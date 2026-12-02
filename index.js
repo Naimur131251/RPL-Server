@@ -9178,6 +9178,604 @@ app.delete(
 );
 
 // ---------------------------------------------------------------------------
+// 8l. AI profile photo generation (2026-12-02, Coder's feature).
+//
+// Flow: the client first saves the ORIGINAL photo as the profile image
+// through the normal profile flow (the profile never waits empty),
+// then POSTs the source URL here. A background job renders TWO images
+// of ONE FIXED design (the prompt below — the same for every player,
+// so every RPL jersey looks identical; there is deliberately no style
+// picker) via Pollinations' Kontext image-to-image model, uploads the
+// results to ImgBB, and notifies the player (type "ai_image_ready").
+// The player then picks one render (choose) or keeps the original.
+//
+// Jobs live in `ai_image_jobs` and are processed IN-PROCESS, one at a
+// time: POST kicks the processor, a 5-second sweep picks up anything
+// queued (and resets jobs a previous run left mid-flight). Progress
+// is a stage-based ESTIMATE — the generation API reports no real
+// percentage: queued 5, generating grows with elapsed time up to 90,
+// uploading 95, done 100.
+//
+// Quota: at most ONE active job per user and at most AI_IMAGE_LIMIT
+// completed generations per user (lifetime). The feature can be
+// switched off by an admin (app_settings { key: "ai_image" },
+// default enabled).
+// ---------------------------------------------------------------------------
+
+const AI_IMAGE_LIMIT = 3;
+const AI_IMAGE_ACTIVE_STATUSES = ["queued", "generating", "uploading"];
+
+/** The one fixed design prompt — verbatim, identical for everyone. */
+const AI_PROFILE_PROMPT =
+  "Strictly preserve 100% of the original face, facial structure, eyes, nose, skin texture, beard, and hair from the uploaded photo without any alteration to their identity. Only change the body pose below the neck: make the person stand with their arms crossed confidently over their chest, body slightly angled to the left, looking directly at the camera with the exact same face. Dress them in a sleek, minimalist black and dark navy blue collared cricket polo jersey with a buttoned placket, subtle grey shoulder stripes, grey sleeve cuffs, and a crisp white 'RPL' logo printed neatly on the left chest. Add a metallic wristwatch on their left wrist. Set the background to a clean, solid dark grey studio backdrop with soft, professional studio portrait lighting.";
+
+const aiGenerateSchema = z.object({
+  sourceImageUrl: z.string().trim().min(1),
+});
+
+const aiChooseSchema = z.object({
+  imageUrl: z.string().trim().min(1),
+});
+
+const aiAdminPatchSchema = z.object({
+  enabled: z.boolean(),
+});
+
+/** Stage-based estimated progress for a job (see the section note). */
+function aiJobProgress(job) {
+  switch (job?.status) {
+    case "queued":
+      return 5;
+    case "generating": {
+      const start = new Date(job.updatedAt ?? job.createdAt).getTime();
+      const elapsedSeconds = Number.isNaN(start)
+        ? 0
+        : Math.max(0, (Date.now() - start) / 1000);
+      return Math.min(90, 15 + Math.floor(elapsedSeconds * 1.2));
+    }
+    case "uploading":
+      return 95;
+    case "done":
+      return 100;
+    default:
+      return null; // failed
+  }
+}
+
+/** The client-safe shape of a job (results only once they exist). */
+function shapeAiJob(job) {
+  if (!job) return null;
+  return {
+    id: idOf(job),
+    sourceImageUrl: job.sourceImageUrl ?? null,
+    status: job.status ?? null,
+    stage: job.status ?? null,
+    progress: aiJobProgress(job),
+    results:
+      job.status === "done" && Array.isArray(job.results) ? job.results : [],
+    chosenUrl: job.chosenUrl ?? null,
+    error: job.status === "failed" ? (job.error ?? null) : null,
+    createdAt: job.createdAt ?? null,
+    updatedAt: job.updatedAt ?? null,
+  };
+}
+
+/** The admin on/off switch; absent doc means enabled (the default). */
+async function isAiImageEnabled(db) {
+  const doc = await db.collection("app_settings").findOne({ key: "ai_image" });
+  return doc?.enabled !== false;
+}
+
+/** True when the value parses as an http(s) URL. */
+function isHttpUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** POST /profile/ai-generate — start a generation job for the caller. */
+app.post("/profile/ai-generate", verifyJWT, async (req, res) => {
+  if (dbNotConfigured(res)) return;
+  const data = validateBody(aiGenerateSchema, req, res);
+  if (!data) return;
+  if (!isHttpUrl(data.sourceImageUrl)) {
+    return res.status(400).json({
+      code: "VALIDATION_ERROR",
+      message: "sourceImageUrl must be an http(s) URL.",
+    });
+  }
+  try {
+    const user = await loadActiveUserOrRespond(req, res);
+    if (!user) return;
+    const db = await getDb();
+    if (!(await isAiImageEnabled(db))) {
+      return res.status(403).json({
+        code: "AI_DISABLED",
+        message: "AI photo generation is switched off right now.",
+      });
+    }
+    const userId = String(req.user.userId);
+    const jobs = db.collection("ai_image_jobs");
+    const active = await jobs.findOne({
+      userId,
+      status: { $in: AI_IMAGE_ACTIVE_STATUSES },
+    });
+    if (active) {
+      return res.status(409).json({
+        code: "AI_JOB_ACTIVE",
+        message: "An AI photo job is already running for you.",
+        jobId: idOf(active),
+        job: shapeAiJob(active),
+      });
+    }
+    const usedCount = await jobs.countDocuments({
+      userId,
+      status: "done",
+    });
+    if (usedCount >= AI_IMAGE_LIMIT) {
+      return res.status(403).json({
+        code: "AI_LIMIT_REACHED",
+        message: "You have used all your AI photo generations.",
+      });
+    }
+    const now = new Date();
+    const doc = {
+      userId,
+      sourceImageUrl: data.sourceImageUrl,
+      status: "queued",
+      results: [],
+      chosenUrl: null,
+      attempts: 0,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const result = await jobs.insertOne(doc);
+    const job = { ...doc, _id: result.insertedId };
+    void processAiImageQueue();
+    return res.status(201).json({ job: shapeAiJob(job) });
+  } catch (error) {
+    console.error("[ai-image generate] failed:", error);
+    return res.status(500).json({
+      code: "SERVER_ERROR",
+      message: "Could not start AI photo generation.",
+    });
+  }
+});
+
+/** GET /profile/ai-jobs/:id — the caller's own job (404 otherwise). */
+app.get("/profile/ai-jobs/:id", verifyJWT, async (req, res) => {
+  if (dbNotConfigured(res)) return;
+  try {
+    const db = await getDb();
+    const job = await findDocById(
+      db.collection("ai_image_jobs"),
+      req.params.id,
+    );
+    if (!job || String(job.userId) !== String(req.user.userId)) {
+      return res.status(404).json({ code: "NOT_FOUND" });
+    }
+    return res.status(200).json({ job: shapeAiJob(job) });
+  } catch (error) {
+    console.error("[ai-image job read] failed:", error);
+    return res.status(500).json({
+      code: "SERVER_ERROR",
+      message: "Could not load the AI photo job.",
+    });
+  }
+});
+
+/**
+ * GET /profile/ai-status — everything the popup/banner logic needs:
+ * the switch, the caller's quota use, their active job (if any) and
+ * their latest finished-but-undecided job (if any).
+ */
+app.get("/profile/ai-status", verifyJWT, async (req, res) => {
+  if (dbNotConfigured(res)) return;
+  try {
+    const db = await getDb();
+    const userId = String(req.user.userId);
+    const jobs = db.collection("ai_image_jobs");
+    const [enabled, usedCount, activeJob, latestDoneJob] = await Promise.all([
+      isAiImageEnabled(db),
+      jobs.countDocuments({ userId, status: "done" }),
+      jobs
+        .find({ userId, status: { $in: AI_IMAGE_ACTIVE_STATUSES } })
+        .sort({ createdAt: -1 })
+        .limit(1)
+        .next(),
+      jobs
+        .find({ userId, status: "done", chosenUrl: null })
+        .sort({ createdAt: -1 })
+        .limit(1)
+        .next(),
+    ]);
+    return res.status(200).json({
+      enabled,
+      limit: AI_IMAGE_LIMIT,
+      usedCount,
+      activeJob: shapeAiJob(activeJob),
+      latestDoneJob: shapeAiJob(latestDoneJob),
+    });
+  } catch (error) {
+    console.error("[ai-image status] failed:", error);
+    return res.status(500).json({
+      code: "SERVER_ERROR",
+      message: "Could not load AI photo status.",
+    });
+  }
+});
+
+/**
+ * POST /profile/ai-jobs/:id/choose — make one of the job's renders the
+ * caller's profile image. Mirrors how POST /api/register/complete (in
+ * the Next.js client) stores a profile photo: the `image` field of
+ * the `user` doc. The AI pick is also kept in `aiImageUrl`, and the
+ * pre-AI photo in `originalImageUrl` (first time only).
+ */
+app.post("/profile/ai-jobs/:id/choose", verifyJWT, async (req, res) => {
+  if (dbNotConfigured(res)) return;
+  const data = validateBody(aiChooseSchema, req, res);
+  if (!data) return;
+  try {
+    const user = await loadActiveUserOrRespond(req, res);
+    if (!user) return;
+    const db = await getDb();
+    const jobs = db.collection("ai_image_jobs");
+    const job = await findDocById(jobs, req.params.id);
+    if (!job || String(job.userId) !== String(req.user.userId)) {
+      return res.status(404).json({ code: "NOT_FOUND" });
+    }
+    if (
+      job.status !== "done" ||
+      !Array.isArray(job.results) ||
+      !job.results.includes(data.imageUrl)
+    ) {
+      return res.status(400).json({
+        code: "VALIDATION_ERROR",
+        message: "Choose one of this job's finished images.",
+      });
+    }
+    const updates = {
+      image: data.imageUrl,
+      aiImageUrl: data.imageUrl,
+      updatedAt: new Date(),
+    };
+    if (!user.originalImageUrl && job.sourceImageUrl) {
+      updates.originalImageUrl = job.sourceImageUrl;
+    }
+    await db.collection("user").updateOne({ _id: user._id }, { $set: updates });
+    await jobs.updateOne(
+      { _id: job._id },
+      { $set: { chosenUrl: data.imageUrl, updatedAt: new Date() } },
+    );
+    return res.status(200).json({ image: data.imageUrl });
+  } catch (error) {
+    console.error("[ai-image choose] failed:", error);
+    return res.status(500).json({
+      code: "SERVER_ERROR",
+      message: "Could not set the AI photo.",
+    });
+  }
+});
+
+/**
+ * POST /profile/ai-jobs/:id/keep-original — the player keeps their
+ * original photo; the job is closed so the banner stops offering it.
+ */
+app.post("/profile/ai-jobs/:id/keep-original", verifyJWT, async (req, res) => {
+  if (dbNotConfigured(res)) return;
+  try {
+    const db = await getDb();
+    const jobs = db.collection("ai_image_jobs");
+    const job = await findDocById(jobs, req.params.id);
+    if (!job || String(job.userId) !== String(req.user.userId)) {
+      return res.status(404).json({ code: "NOT_FOUND" });
+    }
+    if (job.status !== "done") {
+      return res.status(400).json({
+        code: "VALIDATION_ERROR",
+        message: "The job has not finished yet.",
+      });
+    }
+    await jobs.updateOne(
+      { _id: job._id },
+      { $set: { chosenUrl: job.sourceImageUrl, updatedAt: new Date() } },
+    );
+    const updated = await findDocById(jobs, req.params.id);
+    return res.status(200).json({ job: shapeAiJob(updated) });
+  } catch (error) {
+    console.error("[ai-image keep-original] failed:", error);
+    return res.status(500).json({
+      code: "SERVER_ERROR",
+      message: "Could not close the AI photo job.",
+    });
+  }
+});
+
+/** GET /admin/settings/ai-image — the feature switch (admin only). */
+app.get(
+  "/admin/settings/ai-image",
+  verifyJWT,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const db = await getDb();
+      return res.status(200).json({ enabled: await isAiImageEnabled(db) });
+    } catch (error) {
+      console.error("[ai-image admin read] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not load the AI photo setting.",
+      });
+    }
+  },
+);
+
+/** PATCH /admin/settings/ai-image — flip the feature switch. */
+app.patch(
+  "/admin/settings/ai-image",
+  verifyJWT,
+  requireRole("admin"),
+  async (req, res) => {
+    const data = validateBody(aiAdminPatchSchema, req, res);
+    if (!data) return;
+    try {
+      const db = await getDb();
+      await db.collection("app_settings").updateOne(
+        { key: "ai_image" },
+        {
+          $set: {
+            enabled: data.enabled,
+            updatedAt: new Date(),
+            updatedBy: String(req.user.userId),
+          },
+          $setOnInsert: { key: "ai_image" },
+        },
+        { upsert: true },
+      );
+      await logActivity(db, req, {
+        action: "settings_updated",
+        targetType: "settings",
+        targetId: "ai_image",
+        details: { enabled: data.enabled },
+      });
+      return res.status(200).json({ enabled: data.enabled });
+    } catch (error) {
+      console.error("[ai-image admin update] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not save the AI photo setting.",
+      });
+    }
+  },
+);
+
+// --- AI job queue processor ---------------------------------------------------
+//
+// In-process and strictly one job at a time (the generation API is
+// rate-limited and metered, and one-at-a-time keeps the stage-based
+// progress honest). The chain runs the next queued job as soon as one
+// finishes; the 5-second sweep below re-kicks it for jobs queued
+// while the process was busy or down.
+
+let aiImageProcessing = false;
+
+async function processAiImageQueue() {
+  if (aiImageProcessing || !MONGODB_URI) return;
+  aiImageProcessing = true;
+  try {
+    const db = await getDb();
+    const jobs = db.collection("ai_image_jobs");
+    for (;;) {
+      const queued = await jobs
+        .find({ status: "queued" })
+        .sort({ createdAt: 1 })
+        .limit(1)
+        .next();
+      if (!queued) break;
+      // Claim it atomically: only the run that flips queued ->
+      // generating owns the job.
+      const claim = await jobs.updateOne(
+        { _id: queued._id, status: "queued" },
+        { $set: { status: "generating", updatedAt: new Date() } },
+      );
+      if (claim.modifiedCount === 0) continue;
+      await runAiImageJob(db, { ...queued, status: "generating" });
+    }
+  } catch (error) {
+    console.error("[ai-image] queue failed:", error);
+  } finally {
+    aiImageProcessing = false;
+  }
+}
+
+/** Generate the two renders for one claimed job and finish it. */
+async function runAiImageJob(db, job) {
+  const jobs = db.collection("ai_image_jobs");
+  try {
+    const apiKey = process.env.POLLINATIONS_API_KEY;
+    if (!apiKey) {
+      throw new Error("NO_API_KEY");
+    }
+    const buffers = [];
+    for (let i = 0; i < 2; i += 1) {
+      if (i > 0) {
+        // Keep updatedAt fresh so the stale-job sweep never mistakes
+        // this long generation for a dead one.
+        await jobs.updateOne(
+          { _id: job._id },
+          { $set: { updatedAt: new Date() } },
+        );
+      }
+      const seed = Math.floor(Math.random() * 1_000_000) + 1;
+      const url =
+        `https://gen.pollinations.ai/image/${encodeURIComponent(AI_PROFILE_PROMPT)}` +
+        `?model=kontext&image=${encodeURIComponent(job.sourceImageUrl)}` +
+        `&width=1024&height=1024&seed=${seed}`;
+      const response = await fetch(url, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(240_000),
+      });
+      if (!response.ok) {
+        throw new Error(`POLLINATIONS_HTTP_${response.status}`);
+      }
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.length === 0) {
+        throw new Error("POLLINATIONS_EMPTY_RESPONSE");
+      }
+      buffers.push(buffer);
+    }
+
+    await jobs.updateOne(
+      { _id: job._id },
+      { $set: { status: "uploading", updatedAt: new Date() } },
+    );
+    const imgbbKey = process.env.IMGBB_API_KEY;
+    if (!imgbbKey) {
+      throw new Error("NO_IMGBB_KEY");
+    }
+    const results = [];
+    for (const buffer of buffers) {
+      const form = new URLSearchParams();
+      form.set("image", buffer.toString("base64"));
+      const upload = await fetch(
+        `https://api.imgbb.com/1/upload?key=${encodeURIComponent(imgbbKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+          signal: AbortSignal.timeout(120_000),
+        },
+      );
+      const payload = await upload.json().catch(() => null);
+      const hostedUrl = payload?.data?.url;
+      if (!upload.ok || !hostedUrl) {
+        throw new Error("IMGBB_UPLOAD_FAILED");
+      }
+      results.push(hostedUrl);
+    }
+
+    await jobs.updateOne(
+      { _id: job._id },
+      {
+        $set: {
+          status: "done",
+          results,
+          error: null,
+          updatedAt: new Date(),
+        },
+      },
+    );
+    // Auto-apply (Coder's call, 2026-12-02): the FIRST render becomes
+    // the profile photo the moment generation completes — no pick
+    // step. The second render stays saved in job.results. If the
+    // apply itself fails, chosenUrl stays null and the profile-page
+    // banner falls back to offering the manual pick.
+    if (results[0]) {
+      try {
+        const userDoc = await findUserById(db, job.userId);
+        if (userDoc) {
+          const updates = {
+            image: results[0],
+            aiImageUrl: results[0],
+            updatedAt: new Date(),
+          };
+          if (!userDoc.originalImageUrl && job.sourceImageUrl) {
+            updates.originalImageUrl = job.sourceImageUrl;
+          }
+          await db
+            .collection("user")
+            .updateOne({ _id: userDoc._id }, { $set: updates });
+          await jobs.updateOne(
+            { _id: job._id },
+            { $set: { chosenUrl: results[0], updatedAt: new Date() } },
+          );
+        }
+      } catch (applyError) {
+        console.error(
+          `[ai-image] auto-apply failed for job ${idOf(job)}:`,
+          applyError,
+        );
+      }
+    }
+    await notifyUsers(
+      db,
+      [job.userId],
+      "ai_image_ready",
+      { jobId: idOf(job) },
+      "/player/profile",
+      { relatedType: "ai_image_job", relatedId: idOf(job) },
+    );
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "GENERATION_FAILED";
+    const attempts = (job.attempts ?? 0) + 1;
+    console.error(`[ai-image] job ${idOf(job)} failed:`, message);
+    if (attempts < 2) {
+      // One automatic retry: back to the queue (the chain picks it
+      // up again right away).
+      await jobs.updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            status: "queued",
+            attempts,
+            error: message,
+            updatedAt: new Date(),
+          },
+        },
+      );
+    } else {
+      await jobs.updateOne(
+        { _id: job._id },
+        {
+          $set: {
+            status: "failed",
+            attempts,
+            error: message,
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+  }
+}
+
+/**
+ * Periodic sweep: reset jobs a dead run left in generating/uploading
+ * for over 10 minutes back to queued, then kick the processor.
+ * Runs once at startup and every 5 seconds; a no-op without a DB.
+ */
+async function sweepAiImageJobs() {
+  if (!MONGODB_URI) return;
+  try {
+    const db = await getDb();
+    const staleBefore = new Date(Date.now() - 10 * 60 * 1000);
+    await db.collection("ai_image_jobs").updateMany(
+      {
+        status: { $in: ["generating", "uploading"] },
+        updatedAt: { $lt: staleBefore },
+      },
+      { $set: { status: "queued", updatedAt: new Date() } },
+    );
+  } catch (error) {
+    console.error("[ai-image] sweep failed:", error);
+  }
+  void processAiImageQueue();
+}
+
+if (!process.argv.includes("--create-indexes")) {
+  void sweepAiImageJobs();
+  setInterval(() => {
+    void sweepAiImageJobs();
+  }, 5000);
+}
+
+// ---------------------------------------------------------------------------
 // 8k. Phase 12 — JSON 404 for unknown API routes + final error handler.
 // Registered after every route above. Socket.io requests are handled by
 // the Socket.io engine attached to the same HTTP server and never reach
@@ -9230,6 +9828,9 @@ app.use((err, req, res, _next) => {
 //                          unique sparse — offline-send dedupe)
 //      chat_reads:         { userId: 1, groupKey: 1 }     (Round 4,
 //                          unique — one read mark per user+group)
+//      ai_image_jobs:      { userId: 1, createdAt: -1 }   (AI photo)
+//      ai_image_jobs:      { status: 1, createdAt: 1 }    (AI photo,
+//                          the queue processor's claim order)
 // ---------------------------------------------------------------------------
 async function createIndexes() {
   if (!MONGODB_URI) {
@@ -9340,6 +9941,18 @@ async function createIndexes() {
       .collection("chat_reads")
       .createIndex({ userId: 1, groupKey: 1 }, { unique: true }),
   });
+  results.push({
+    collection: "ai_image_jobs",
+    index: await db
+      .collection("ai_image_jobs")
+      .createIndex({ userId: 1, createdAt: -1 }),
+  });
+  results.push({
+    collection: "ai_image_jobs",
+    index: await db
+      .collection("ai_image_jobs")
+      .createIndex({ status: 1, createdAt: 1 }),
+  });
 
   for (const result of results) {
     console.log(`[create-indexes] ${result.collection}: ${result.index} ready`);
@@ -9348,29 +9961,22 @@ async function createIndexes() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Server Start — Local + Vercel
+// 10. Start — `node index.js --create-indexes` runs index creation and exits;
+//    plain `node index.js` starts the server.
 // ---------------------------------------------------------------------------
-
-const isCreateIndexes = process.argv.includes("--create-indexes");
-
-if (isCreateIndexes) {
+if (process.argv.includes("--create-indexes")) {
   createIndexes()
     .then(() => process.exit(0))
     .catch((error) => {
       console.error("[create-indexes] Failed:", error);
       process.exit(1);
     });
-} else if (!process.env.VERCEL) {
-  // Local development only
+} else {
   httpServer.listen(PORT, () => {
     console.log(`RPL server listening on http://localhost:${PORT}`);
   });
 }
 
-// Vercel requires a default export
-export default app;
-
-// Named exports for local testing and other modules
 export {
   app,
   io,
