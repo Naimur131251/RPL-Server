@@ -7,13 +7,13 @@
     "mongodb": "^7.9.1",
     "nodemailer": "^10.6.1",
     "socket.io": "^4.8.4",
+    "web-push": "^4.0.0",
     "zod": "^4.6.7"
   },
   "name": "rpl-server",
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
-  "devDependencies": {},
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"
   },

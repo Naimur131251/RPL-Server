@@ -8911,6 +8911,7 @@ async function notifyUsers(
 ) {
   try {
     const seen = new Set();
+    const notified = [];
     for (const raw of userIds ?? []) {
       if (raw == null) continue;
       const id = String(raw);
@@ -8918,6 +8919,13 @@ async function notifyUsers(
       seen.add(id);
       if (excludeId != null && id === String(excludeId)) continue;
       await createNotification(db, id, type, data, link, related);
+      notified.push(id);
+    }
+    // Pack 9: the same notification, pushed to the recipients'
+    // phones (Web Push, section 8l). Fire-and-forget — a push
+    // problem must never slow down or break this fan-out.
+    if (notified.length > 0) {
+      void sendPushToUsers(db, notified, type, data, link);
     }
   } catch (error) {
     console.error("[notification] fan-out failed:", error);
@@ -9180,6 +9188,365 @@ app.delete(
 );
 
 // ---------------------------------------------------------------------------
+// 8l. Launch (Pack 9) — Web Push: the in-app notification, pushed to
+//     the phone even when the app is closed.
+//
+// Subscriptions live in `push_subscriptions` (one doc per browser
+// endpoint, bound to the user who subscribed from it). Sending hooks
+// into notifyUsers (section 8j): after the in-app notifications are
+// stored, each recipient's subscriptions get a Web Push whose body is
+// rendered HERE from the PUSH_TEXT map — a compact server-side mirror
+// of the client's bn/en dictionary templates, in the recipient's own
+// preference language (user_preferences.language, default bn).
+//
+// GRACEFUL BY DESIGN: the `web-push` package is loaded lazily and
+// VAPID keys come from the environment (VAPID_PUBLIC_KEY /
+// VAPID_PRIVATE_KEY / VAPID_SUBJECT). When either is missing, every
+// push entry point silently no-ops — the rest of the system must
+// never break because push is unconfigured. A subscription the push
+// service reports as gone (HTTP 404/410) is deleted; other send
+// failures are logged only.
+// ---------------------------------------------------------------------------
+
+const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || "";
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || "";
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:admin@rpl.local";
+const PUSH_TITLE = "RPL — RUET Premier League";
+
+let webPushModule = null;
+let webPushLoadAttempted = false;
+
+/**
+ * The web-push module with VAPID details applied, or null when push
+ * is unavailable (package missing or VAPID keys unset). Loaded once,
+ * lazily, so an unconfigured deployment never pays for it.
+ */
+async function getWebPush() {
+  if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) return null;
+  if (!webPushLoadAttempted) {
+    webPushLoadAttempted = true;
+    try {
+      const mod = await import("web-push");
+      webPushModule = mod.default ?? mod;
+      webPushModule.setVapidDetails(
+        VAPID_SUBJECT,
+        VAPID_PUBLIC_KEY,
+        VAPID_PRIVATE_KEY,
+      );
+    } catch (error) {
+      console.error("[push] web-push unavailable:", error);
+      webPushModule = null;
+    }
+  }
+  return webPushModule;
+}
+
+/** Enum localizations mirroring the client's status_* dictionary keys. */
+const PUSH_STATUS_TEXT = {
+  approved: { bn: "অনুমোদিত", en: "Approved" },
+  rejected: { bn: "প্রত্যাখ্যাত", en: "Rejected" },
+  pending: { bn: "অপেক্ষমাণ", en: "Pending" },
+  in_review: { bn: "পর্যালোচনাধীন", en: "In Review" },
+  resolved: { bn: "সমাধান হয়েছে", en: "Resolved" },
+  dismissed: { bn: "খারিজ", en: "Dismissed" },
+};
+
+/** Role localizations mirroring lib/roles' roleLabel. */
+const PUSH_ROLE_TEXT = {
+  admin: { bn: "অ্যাডমিন", en: "Admin" },
+  captain: { bn: "ক্যাপ্টেন", en: "Captain" },
+  player: { bn: "প্লেয়ার", en: "Player" },
+  moderator: { bn: "মডারেটর", en: "Moderator" },
+};
+
+/**
+ * Per-type push body templates (bn + en) — a compact mirror of the
+ * client's notif*Body dictionary strings, placeholders included.
+ * application_decision carries an extra *Approved pair, mirroring
+ * the client's dedicated approved-application body.
+ */
+const PUSH_TEXT = {
+  application_submitted: {
+    bn: "{teamName} দল {tournamentName} টুর্নামেন্টে আবেদন করেছে।",
+    en: "{teamName} applied to the {tournamentName} tournament.",
+  },
+  application_decision: {
+    bn: "{tournamentName} টুর্নামেন্টে আপনার দলের আবেদন {decision} হয়েছে।",
+    en: "Your team's application for the {tournamentName} tournament was {decision}.",
+    bnApproved:
+      "অভিনন্দন! {tournamentName} টুর্নামেন্টে আপনার দলের আবেদন অনুমোদিত হয়েছে। এখন ফিক্সচারের জন্য অপেক্ষা করুন।",
+    enApproved:
+      "Congratulations! Your team's application for the {tournamentName} tournament was approved. Please wait for the fixtures.",
+  },
+  announcement: {
+    bn: "একটি নতুন ঘোষণা প্রকাশিত হয়েছে।",
+    en: "A new announcement has been published.",
+  },
+  match_scheduled: {
+    bn: "{teamAName} বনাম {teamBName} — {date}",
+    en: "{teamAName} vs {teamBName} — {date}",
+  },
+  match_live: {
+    bn: "{teamAName} বনাম {teamBName} ম্যাচ শুরু হয়েছে।",
+    en: "The {teamAName} vs {teamBName} match has started.",
+  },
+  result_submitted: {
+    bn: "{teamAName} বনাম {teamBName} ম্যাচের ফলাফল জমা পড়েছে।",
+    en: "A result was submitted for {teamAName} vs {teamBName}.",
+  },
+  result_verified: {
+    bn: "{teamAName} বনাম {teamBName}: {summary}",
+    en: "{teamAName} vs {teamBName}: {summary}",
+  },
+  result_rejected: {
+    bn: "{teamAName} বনাম {teamBName} — কারণ: {reason}",
+    en: "{teamAName} vs {teamBName} — Reason: {reason}",
+  },
+  report_status: {
+    bn: "“{title}” রিপোর্টটির অবস্থা এখন: {status}",
+    en: "Your report “{title}” is now: {status}",
+  },
+  role_changed: {
+    bn: "আপনার বর্তমান ভূমিকা: {roles}",
+    en: "Your current roles: {roles}",
+  },
+  team_joined: {
+    bn: "আপনি {teamName} দলে যোগ দিয়েছেন।",
+    en: "You have joined {teamName}.",
+  },
+  team_switched: {
+    bn: "আপনাকে {teamName} দলে সরিয়ে দেওয়া হয়েছে।",
+    en: "You have been moved to {teamName}.",
+  },
+  team_removed: {
+    bn: "আপনাকে {teamName} দল থেকে সরিয়ে দেওয়া হয়েছে।",
+    en: "You have been removed from {teamName}.",
+  },
+  team_created: {
+    bn: "{captainName} “{teamName}” নামে একটি দল তৈরি করেছেন — অনুমোদনের অপেক্ষায়।",
+    en: "{captainName} created a team named “{teamName}” — awaiting approval.",
+  },
+  team_decision: {
+    bn: "আপনার দল “{teamName}”: {decision}",
+    en: "Your team “{teamName}”: {decision}",
+  },
+  squad_request_submitted: {
+    bn: "{playerName}-কে {teamName} দলে নেওয়ার অনুরোধ এসেছে।",
+    en: "Request to add {playerName} to {teamName}.",
+  },
+  squad_request_decision: {
+    bn: "{teamName} দলে {playerName}-এর অনুরোধ: {decision}",
+    en: "Request for {playerName} to join {teamName}: {decision}",
+  },
+};
+
+const PUSH_FALLBACK_BODY = {
+  bn: "নতুন notification এসেছে — app খুলে দেখুন",
+  en: "You have a new notification — open the app to view it.",
+};
+
+function fillPushTemplate(template, data) {
+  return template.replace(/\{(\w+)\}/g, (_m, key) => {
+    const value = data?.[key];
+    return value == null || value === "" ? "—" : String(value);
+  });
+}
+
+/**
+ * Render one notification's push body in the recipient's language.
+ * Mirrors NotificationList's renderText: enum values (decision /
+ * status) and role lists are localized BEFORE substitution, an
+ * approved application uses its dedicated body, and an
+ * announcement's own title is the most useful body there is.
+ */
+function renderPushBody(type, rawData, lang) {
+  const data = { ...(rawData ?? {}) };
+  const rawDecision = typeof data.decision === "string" ? data.decision : null;
+  if (
+    (type === "application_decision" ||
+      type === "team_decision" ||
+      type === "squad_request_decision") &&
+    rawDecision &&
+    PUSH_STATUS_TEXT[rawDecision]
+  ) {
+    data.decision = PUSH_STATUS_TEXT[rawDecision][lang];
+  }
+  if (type === "report_status" && typeof data.status === "string") {
+    const mapped = PUSH_STATUS_TEXT[data.status];
+    if (mapped) data.status = mapped[lang];
+  }
+  if (type === "role_changed" && typeof data.roles === "string") {
+    data.roles = data.roles
+      .split(",")
+      .map((r) => PUSH_ROLE_TEXT[r.trim()]?.[lang] ?? r.trim())
+      .join(", ");
+  }
+  if (
+    type === "announcement" &&
+    typeof data.title === "string" &&
+    data.title.trim()
+  ) {
+    return data.title;
+  }
+  const entry = PUSH_TEXT[type];
+  if (!entry) return PUSH_FALLBACK_BODY[lang];
+  const template =
+    type === "application_decision" && rawDecision === "approved"
+      ? (entry[`${lang}Approved`] ?? entry[lang])
+      : entry[lang];
+  return fillPushTemplate(template, data);
+}
+
+/**
+ * Push one notification to every subscription of the given users.
+ * Fire-and-forget by contract (callers use `void`): never throws,
+ * silently no-ops when push is unconfigured or nobody subscribed.
+ */
+async function sendPushToUsers(db, userIds, type, data, link) {
+  try {
+    const wp = await getWebPush();
+    if (!wp || !db || !Array.isArray(userIds) || userIds.length === 0) return;
+    const ids = [...new Set(userIds.map((id) => String(id)))];
+    const subs = await db
+      .collection("push_subscriptions")
+      .find({ userId: { $in: ids } })
+      .toArray();
+    if (subs.length === 0) return;
+    const prefs = await db
+      .collection("user_preferences")
+      .find({ userId: { $in: ids } })
+      .toArray();
+    const langByUser = new Map(
+      prefs.map((p) => [String(p.userId), p.language === "en" ? "en" : "bn"]),
+    );
+    await Promise.allSettled(
+      subs.map(async (sub) => {
+        const lang = langByUser.get(String(sub.userId)) ?? "bn";
+        const payload = JSON.stringify({
+          title: PUSH_TITLE,
+          body: renderPushBody(type, data, lang),
+          link: link ?? null,
+        });
+        try {
+          await wp.sendNotification(
+            { endpoint: sub.endpoint, keys: sub.keys },
+            payload,
+          );
+        } catch (error) {
+          if (error?.statusCode === 404 || error?.statusCode === 410) {
+            // The push service says this subscription is gone for
+            // good (uninstalled / expired) — drop it.
+            await db
+              .collection("push_subscriptions")
+              .deleteOne({ _id: sub._id });
+          } else {
+            console.error(
+              "[push] send failed:",
+              error?.statusCode ?? error?.message ?? error,
+            );
+          }
+        }
+      }),
+    );
+  } catch (error) {
+    console.error("[push] fan-out failed:", error);
+  }
+}
+
+const pushSubscribeSchema = z.object({
+  subscription: z.object({
+    endpoint: z.string().min(1),
+    keys: z.object({
+      p256dh: z.string().min(1),
+      auth: z.string().min(1),
+    }),
+  }),
+  userAgent: z.string().max(400).optional(),
+});
+
+const pushUnsubscribeSchema = z.object({
+  endpoint: z.string().min(1),
+});
+
+/** GET /push/vapid-public-key — the key browsers subscribe with. */
+app.get("/push/vapid-public-key", verifyJWT, async (req, res) => {
+  if (!VAPID_PUBLIC_KEY) {
+    return res.status(503).json({
+      code: "PUSH_NOT_CONFIGURED",
+      message: "Push notifications are not configured on this server.",
+    });
+  }
+  return res.status(200).json({ publicKey: VAPID_PUBLIC_KEY });
+});
+
+/** POST /push/subscribe — upsert this browser's subscription (by endpoint). */
+app.post(
+  "/push/subscribe",
+  verifyJWT,
+  requireRole(...ANY_ROLE),
+  async (req, res) => {
+    if (dbNotConfigured(res)) return;
+    const data = validateBody(pushSubscribeSchema, req, res);
+    if (!data) return;
+    try {
+      const user = await loadActiveUserOrRespond(req, res);
+      if (!user) return;
+      const db = await getDb();
+      const now = new Date();
+      await db.collection("push_subscriptions").updateOne(
+        { endpoint: data.subscription.endpoint },
+        {
+          $set: {
+            userId: String(req.user.userId),
+            endpoint: data.subscription.endpoint,
+            keys: data.subscription.keys,
+            userAgent: data.userAgent ?? null,
+            updatedAt: now,
+          },
+          $setOnInsert: { createdAt: now },
+        },
+        { upsert: true },
+      );
+      return res.status(200).json({ ok: true });
+    } catch (error) {
+      console.error("[push subscribe] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not save the push subscription.",
+      });
+    }
+  },
+);
+
+/** POST /push/unsubscribe — drop the caller's subscription for an endpoint. */
+app.post(
+  "/push/unsubscribe",
+  verifyJWT,
+  requireRole(...ANY_ROLE),
+  async (req, res) => {
+    if (dbNotConfigured(res)) return;
+    const data = validateBody(pushUnsubscribeSchema, req, res);
+    if (!data) return;
+    try {
+      const user = await loadActiveUserOrRespond(req, res);
+      if (!user) return;
+      const db = await getDb();
+      await db.collection("push_subscriptions").deleteOne({
+        endpoint: data.endpoint,
+        userId: String(req.user.userId),
+      });
+      return res.status(200).json({ ok: true });
+    } catch (error) {
+      console.error("[push unsubscribe] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not remove the push subscription.",
+      });
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
 // 8k. Phase 12 — JSON 404 for unknown API routes + final error handler.
 // Registered after every route above. Socket.io requests are handled by
 // the Socket.io engine attached to the same HTTP server and never reach
@@ -9341,6 +9708,16 @@ async function createIndexes() {
     index: await db
       .collection("chat_reads")
       .createIndex({ userId: 1, groupKey: 1 }, { unique: true }),
+  });
+  results.push({
+    collection: "push_subscriptions",
+    index: await db.collection("push_subscriptions").createIndex({ userId: 1 }),
+  });
+  results.push({
+    collection: "push_subscriptions",
+    index: await db
+      .collection("push_subscriptions")
+      .createIndex({ endpoint: 1 }, { unique: true }),
   });
   for (const result of results) {
     console.log(`[create-indexes] ${result.collection}: ${result.index} ready`);
