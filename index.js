@@ -591,6 +591,10 @@ async function createDeviceAndTokens(db, user, device) {
         deviceId: device.deviceId,
         deviceName: device.deviceName,
         refreshTokenHash: sha256Hex(refreshToken),
+        // A fresh exchange/swap starts a clean rotation chain — any
+        // grace entry from a previous pair is void.
+        prevRefreshTokenHash: null,
+        prevRefreshExpiresAt: null,
         lastActiveAt: now,
       },
       $setOnInsert: { createdAt: now },
@@ -757,11 +761,23 @@ app.post("/auth/swap-device", authRateLimiter, async (req, res) => {
   }
 });
 
+/** Grace window for the just-rotated-out refresh token (see below). */
+const REFRESH_GRACE_MS = 30 * 1000;
+
 /**
  * POST /auth/refresh — rotate a refresh token: verify the JWT (type
  * "refresh"), find the device record by deviceId, compare the stored
- * SHA-256 hash, then issue a NEW pair and store the NEW hash. Any
- * mismatch -> 401 (the old refresh token is dead after one use).
+ * SHA-256 hash, then issue a NEW pair and store the NEW hash.
+ *
+ * Grace (2026-12-03, the occasional-NO_SESSION fix): tabs share
+ * localStorage, so two tabs can present the SAME refresh token at
+ * nearly the same moment. The first rotates it; without grace the
+ * second would be rejected and its client would wipe the pair —
+ * killing the session in every tab. The rotated-out hash therefore
+ * stays acceptable for REFRESH_GRACE_MS (as prevRefreshTokenHash):
+ * a grace hit rotates again from the current state and returns the
+ * fresh pair, so both tabs converge on the newest stored pair. Any
+ * other mismatch -> 401.
  */
 app.post("/auth/refresh", authRateLimiter, async (req, res) => {
   if (dbNotConfigured(res)) return;
@@ -790,7 +806,15 @@ app.post("/auth/refresh", authRateLimiter, async (req, res) => {
       userId: decoded.sub,
       deviceId,
     });
-    if (!record || record.refreshTokenHash !== sha256Hex(refreshToken)) {
+    const presentedHash = sha256Hex(refreshToken);
+    const matchesCurrent =
+      record !== null && record.refreshTokenHash === presentedHash;
+    const matchesGrace =
+      record !== null &&
+      record.prevRefreshTokenHash === presentedHash &&
+      record.prevRefreshExpiresAt &&
+      new Date(record.prevRefreshExpiresAt) > new Date();
+    if (!record || (!matchesCurrent && !matchesGrace)) {
       return res.status(401).json({
         code: "UNAUTHORIZED",
         message: "Refresh token is no longer valid for this device.",
@@ -808,6 +832,11 @@ app.post("/auth/refresh", authRateLimiter, async (req, res) => {
       { _id: record._id },
       {
         $set: {
+          // The hash being replaced becomes the grace entry, so a
+          // racing tab still holding it succeeds instead of wiping
+          // the pair (see the route comment above).
+          prevRefreshTokenHash: record.refreshTokenHash,
+          prevRefreshExpiresAt: new Date(Date.now() + REFRESH_GRACE_MS),
           refreshTokenHash: sha256Hex(tokens.refreshToken),
           lastActiveAt: new Date(),
         },
@@ -2243,12 +2272,10 @@ app.post(
           .collection("chat_messages")
           .findOne({ senderId, clientId: data.clientId });
         if (existing) {
-          return res
-            .status(200)
-            .json({
-              message: shapeChatMessage(existing, group),
-              deduped: true,
-            });
+          return res.status(200).json({
+            message: shapeChatMessage(existing, group),
+            deduped: true,
+          });
         }
       }
       const doc = {
