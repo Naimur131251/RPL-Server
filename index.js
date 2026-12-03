@@ -9977,6 +9977,8 @@ if (process.argv.includes("--create-indexes")) {
   });
 }
 
+export default app;
+
 export {
   app,
   io,
