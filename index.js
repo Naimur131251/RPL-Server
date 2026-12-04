@@ -2023,22 +2023,48 @@ function chatAccessFor(user, group) {
   return null;
 }
 
-async function chatMemberCount(db, group) {
+/**
+ * The group's member user docs (id/name/image only), derived live
+ * with the same rules chatAccessFor enforces: captains chat = every
+ * captain/admin; team chat = every user with that teamId, plus the
+ * team's captain. (An admin with oversight-only access to a team
+ * chat is NOT a member and is not listed.) Feeds the group summary's
+ * member list (the client's @-mention popup) and mention validation
+ * on send; the summary's memberCount is this list's length, which
+ * matches the old count exactly.
+ */
+async function chatGroupMembers(db, group) {
+  const projection = { _id: 1, name: 1, image: 1 };
+  let docs;
   if (group.type === "captains") {
-    return db
+    docs = await db
       .collection("user")
-      .countDocuments({ roles: { $in: ["captain", "admin"] } });
+      .find({ roles: { $in: ["captain", "admin"] } }, { projection })
+      .toArray();
+  } else {
+    docs = await db
+      .collection("user")
+      .find({ teamId: { $in: chatIdVariants(group.teamId) } }, { projection })
+      .toArray();
+    if (group.team?.captainId != null) {
+      const captainId = String(group.team.captainId);
+      if (!docs.some((d) => String(d._id) === captainId)) {
+        const captain = await findDocById(
+          db.collection("user"),
+          group.team.captainId,
+        );
+        if (captain) {
+          docs.push({
+            _id: captain._id,
+            name: captain.name ?? null,
+            image: captain.image ?? null,
+          });
+        }
+      }
+    }
   }
-  const members = await db
-    .collection("user")
-    .find(
-      { teamId: { $in: chatIdVariants(group.teamId) } },
-      { projection: { _id: 1 } },
-    )
-    .toArray();
-  const ids = new Set(members.map((m) => String(m._id)));
-  if (group.team?.captainId != null) ids.add(String(group.team.captainId));
-  return ids.size;
+  docs.sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
+  return docs;
 }
 
 function shapeChatMessage(message, group) {
@@ -2066,6 +2092,13 @@ function shapeChatMessage(message, group) {
     text: message.text ?? null,
     clientId: message.clientId ?? null,
     createdAt: message.createdAt ?? null,
+    // Pack 15: reply snapshot (name + excerpt frozen at send time, so
+    // the quote still renders after the target is deleted) and the
+    // validated @-mentions as { id, name } snapshots.
+    replyToId: message.replyToId ?? null,
+    replyToName: message.replyToName ?? null,
+    replyToText: message.replyToText ?? null,
+    mentions: Array.isArray(message.mentions) ? message.mentions : [],
   };
 }
 
@@ -2085,12 +2118,20 @@ async function chatGroupSummary(db, user, group) {
   };
   if (read?.lastReadAt) unreadQuery.createdAt = { $gt: read.lastReadAt };
   const unreadCount = await messagesCol.countDocuments(unreadQuery);
+  const members = await chatGroupMembers(db, group);
   return {
     key: group.key,
     type: group.type,
     teamId: group.teamId,
     title: group.title,
-    memberCount: await chatMemberCount(db, group),
+    memberCount: members.length,
+    // Pack 15: the member list itself (id/name/image only) — the
+    // client's @-mention popup reads it from here.
+    members: members.map((m) => ({
+      id: String(m._id),
+      name: m.name ?? null,
+      image: m.image ?? null,
+    })),
     lastMessage: lastDocs[0] ? shapeChatMessage(lastDocs[0], group) : null,
     unreadCount,
   };
@@ -2252,6 +2293,11 @@ app.get(
 const sendChatMessageSchema = z.object({
   text: z.string().trim().min(1).max(1000),
   clientId: z.string().trim().min(1).max(64).optional(),
+  // Pack 15: reply target + @-mention user ids. Both are re-validated
+  // against live data in the handler — the client is never trusted
+  // for the reply snapshot or the mentioned names.
+  replyToId: z.string().trim().min(1).max(64).optional(),
+  mentions: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
 });
 
 /** POST /chats/:groupKey/messages — idempotent per (senderId, clientId). */
@@ -2278,6 +2324,44 @@ app.post(
           });
         }
       }
+      // Pack 15 — reply snapshot: resolve the target inside THIS
+      // group only and freeze its sender name + a text excerpt on
+      // the new message. An unknown or foreign replyToId is ignored
+      // (the message still posts, without reply fields).
+      let replyFields = {};
+      if (data.replyToId) {
+        const target = await findDocById(
+          db.collection("chat_messages"),
+          data.replyToId,
+        );
+        if (target && target.groupKey === group.key) {
+          replyFields = {
+            replyToId: idOf(target),
+            replyToName: target.senderName ?? null,
+            replyToText: String(target.text ?? "").slice(0, 120),
+          };
+        }
+      }
+      // Pack 15 — mentions: keep only ids that are members of this
+      // group right now (derived membership), deduped, capped at 20,
+      // stored as { id, name } snapshots so rendering never needs a
+      // user lookup.
+      let mentionDocs = [];
+      if (Array.isArray(data.mentions) && data.mentions.length > 0) {
+        const members = await chatGroupMembers(db, group);
+        const byId = new Map(members.map((m) => [String(m._id), m]));
+        const seen = new Set();
+        for (const rawId of data.mentions) {
+          const id = String(rawId);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const member = byId.get(id);
+          if (member) {
+            mentionDocs.push({ id, name: member.name ?? null });
+          }
+          if (mentionDocs.length >= 20) break;
+        }
+      }
       const doc = {
         groupKey: group.key,
         senderId,
@@ -2286,6 +2370,8 @@ app.post(
         senderRoles: me.roles ?? ["player"],
         text: data.text,
         clientId: data.clientId ?? null,
+        ...replyFields,
+        mentions: mentionDocs,
         createdAt: new Date(),
       };
       const inserted = await db.collection("chat_messages").insertOne(doc);
