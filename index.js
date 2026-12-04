@@ -3061,7 +3061,10 @@ const ALL_ROLES = ["admin", "captain", "moderator", "player"];
 
 // --- Phase 6 shaping helpers -------------------------------------------------
 
-function shapeSquadUser(user, { includeContact = false } = {}) {
+function shapeSquadUser(
+  user,
+  { includeContact = false, includePhone = false } = {},
+) {
   const shaped = {
     id: String(user._id),
     name: user.name ?? null,
@@ -3071,13 +3074,18 @@ function shapeSquadUser(user, { includeContact = false } = {}) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
+    category: user.category ?? null,
     roles: user.roles ?? ["player"],
     status: user.status ?? "active",
   };
   // Email/phoneNumber leave the server in Phase 6 responses ONLY for
-  // squad views requested by an admin (see GET /teams/:id).
+  // squad views requested by an admin (see GET /teams/:id). Phone alone
+  // (never email) is also shared with the team's own captain and members
+  // so teammates can contact each other (includePhone, same endpoint).
   if (includeContact) {
     shaped.email = user.email ?? null;
+    shaped.phoneNumber = user.phoneNumber ?? null;
+  } else if (includePhone) {
     shaped.phoneNumber = user.phoneNumber ?? null;
   }
   return shaped;
@@ -3304,6 +3312,16 @@ app.get(
       if (!team) return res.status(404).json({ code: "NOT_FOUND" });
       const teamId = idOf(team);
       const includeContact = isAdmin(req);
+      // The team's own captain and members also receive phone numbers
+      // (not emails) so teammates can contact each other.
+      const viewerId = idOf(req.user);
+      const viewerIsMember =
+        !!viewerId &&
+        (String(team.captainId ?? "") === viewerId ||
+          idCandidates(teamId)
+            .map(String)
+            .includes(String(req.user.teamId ?? "")));
+      const includePhone = includeContact || viewerIsMember;
 
       const squadDocs = await db
         .collection("user")
@@ -3324,9 +3342,11 @@ app.get(
           ...(await shapeTeam(db, team)),
           updatedAt: team.updatedAt ?? null,
         },
-        squad: squadDocs.map((u) => shapeSquadUser(u, { includeContact })),
+        squad: squadDocs.map((u) =>
+          shapeSquadUser(u, { includeContact, includePhone }),
+        ),
         captain: captainDoc
-          ? shapeSquadUser(captainDoc, { includeContact })
+          ? shapeSquadUser(captainDoc, { includeContact, includePhone })
           : null,
         membershipHistoryCount,
       });
@@ -3939,6 +3959,162 @@ async function shapeSquadRequest(
   return shaped;
 }
 
+// --- Squad category rules (Category Pick) ----------------------------------
+//
+// Players may carry a `category` (a single letter "A"–"J", assigned
+// by an admin; null/missing = uncategorized). A captain may hold at
+// most `categoryPickLimit` players from any ONE category — the limit
+// is an admin setting stored as one doc in `app_settings`
+// ({ key: "squad_rules", categoryPickLimit: 1 | 2 }, default 2 when
+// the doc is missing). The quota is PER TEAM: one captain filling a
+// category never blocks another captain. Enforcement rides on the
+// squad-request flow (request create + admin approval); an admin's
+// direct add/switch stays an override and is never blocked.
+
+const CATEGORY_PATTERN = /^[A-J]$/;
+
+/** A stored category value → "A"–"J" or null (anything else = none). */
+function normalizePlayerCategory(value) {
+  if (value == null) return null;
+  const c = String(value).trim().toUpperCase();
+  return CATEGORY_PATTERN.test(c) ? c : null;
+}
+
+/** The configured per-category pick limit (default 2). */
+async function loadCategoryPickLimit(db) {
+  const doc = await db
+    .collection("app_settings")
+    .findOne({ key: "squad_rules" });
+  return doc?.categoryPickLimit === 1 ? 1 : 2;
+}
+
+/**
+ * How many of a team's picks already sit in `category`: current
+ * members (user.teamId) plus — when includePending — the players of
+ * the team's PENDING squad requests.
+ */
+async function countTeamCategoryPicks(
+  db,
+  teamId,
+  category,
+  { includePending = false } = {},
+) {
+  const members = await db
+    .collection("user")
+    .find({ teamId: { $in: idCandidates(teamId) } })
+    .toArray();
+  let count = members.filter(
+    (u) => normalizePlayerCategory(u.category) === category,
+  ).length;
+  if (includePending) {
+    const pending = await db
+      .collection("squad_requests")
+      .find({
+        teamId: { $in: idCandidates(teamId) },
+        status: "pending",
+      })
+      .toArray();
+    for (const request of pending) {
+      const pendingPlayer = await findUserById(db, request.playerId);
+      if (
+        pendingPlayer &&
+        normalizePlayerCategory(pendingPlayer.category) === category
+      ) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+/** GET /squad-rules — the category pick limit, for any signed-in role
+ *  (the captain's squad page needs it to render quotas). */
+app.get(
+  "/squad-rules",
+  verifyJWT,
+  requireRole(...ALL_ROLES),
+  async (req, res) => {
+    try {
+      const db = await getDb();
+      return res
+        .status(200)
+        .json({ categoryPickLimit: await loadCategoryPickLimit(db) });
+    } catch (error) {
+      console.error("[squad rules read] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not load the squad rules.",
+      });
+    }
+  },
+);
+
+/** GET /admin/squad-rules — the admin view of the same setting. */
+app.get(
+  "/admin/squad-rules",
+  verifyJWT,
+  requireRole("admin"),
+  async (req, res) => {
+    try {
+      const db = await getDb();
+      return res
+        .status(200)
+        .json({ categoryPickLimit: await loadCategoryPickLimit(db) });
+    } catch (error) {
+      console.error("[admin squad rules read] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not load the squad rules.",
+      });
+    }
+  },
+);
+
+const patchSquadRulesSchema = z.object({
+  categoryPickLimit: z.union([z.literal(1), z.literal(2)]),
+});
+
+/** PATCH /admin/squad-rules — set how many players a captain may
+ *  take from one category (1 or 2). Upserts the app_settings doc. */
+app.patch(
+  "/admin/squad-rules",
+  verifyJWT,
+  requireRole("admin"),
+  async (req, res) => {
+    const data = validateBody(patchSquadRulesSchema, req, res);
+    if (!data) return;
+    try {
+      const db = await getDb();
+      await db.collection("app_settings").updateOne(
+        { key: "squad_rules" },
+        {
+          $set: {
+            key: "squad_rules",
+            categoryPickLimit: data.categoryPickLimit,
+            updatedAt: new Date(),
+          },
+        },
+        { upsert: true },
+      );
+      await logActivity(db, req, {
+        action: "squad_rules_updated",
+        targetType: "settings",
+        targetId: "squad_rules",
+        details: { categoryPickLimit: data.categoryPickLimit },
+      });
+      return res
+        .status(200)
+        .json({ categoryPickLimit: data.categoryPickLimit });
+    } catch (error) {
+      console.error("[admin squad rules update] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not save the squad rules.",
+      });
+    }
+  },
+);
+
 /**
  * POST /teams/:id/squad-requests — the team's captain requests a
  * player. The player must be FREE (the same core rule as the old
@@ -4010,6 +4186,25 @@ app.post(
           message:
             "Another team already has a pending request for this player.",
         });
+      }
+
+      // Category Pick quota: members + this team's pending requests
+      // in the player's category may not reach the configured limit.
+      // Uncategorized players are never limited.
+      const playerCategory = normalizePlayerCategory(player.category);
+      if (playerCategory) {
+        const limit = await loadCategoryPickLimit(db);
+        const used = await countTeamCategoryPicks(db, teamId, playerCategory, {
+          includePending: true,
+        });
+        if (used >= limit) {
+          return res.status(409).json({
+            code: "CATEGORY_LIMIT_REACHED",
+            message: `Your team already has ${limit} player(s) from category ${playerCategory} — the per-category limit set by the admin.`,
+            category: playerCategory,
+            limit,
+          });
+        }
       }
 
       const now = new Date();
@@ -4237,6 +4432,29 @@ app.patch(
           });
         }
         const alreadyMember = playerTeamId != null;
+        // Category Pick quota, re-checked at decision time against
+        // APPROVED members only (pending requests of other players
+        // do not block an approval). On a full category the answer
+        // is 409 and the request STAYS pending, mirroring the
+        // PLAYER_IN_OTHER_TEAM re-check above.
+        const playerCategory = normalizePlayerCategory(player.category);
+        if (playerCategory && !alreadyMember) {
+          const limit = await loadCategoryPickLimit(db);
+          const memberCount = await countTeamCategoryPicks(
+            db,
+            teamId,
+            playerCategory,
+            { includePending: false },
+          );
+          if (memberCount >= limit) {
+            return res.status(409).json({
+              code: "CATEGORY_LIMIT_REACHED",
+              message: `This team already has ${limit} player(s) from category ${playerCategory} — the request stays pending; reject it or raise the category limit.`,
+              category: playerCategory,
+              limit,
+            });
+          }
+        }
         if (!alreadyMember) {
           await movePlayerToTeam(db, player, teamId, {
             removedBy: req.user.userId,
@@ -4361,6 +4579,7 @@ function shapePlayer(user, teamMap, { includeEmail = false } = {}) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
+    category: user.category ?? null,
     roles: user.roles ?? ["player"],
     teamId: user.teamId ?? null,
     teamName: team?.name ?? null,
@@ -5542,6 +5761,7 @@ function shapeAdminUser(user, teamMap) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
+    category: user.category ?? null,
     roles: user.roles ?? ["player"],
     status: user.status ?? "active",
     teamId: user.teamId != null ? String(user.teamId) : null,
@@ -5907,6 +6127,10 @@ const adminPatchUserSchema = z
     name: z.string().trim().min(1).optional(),
     position: z.string().trim().optional(),
     image: urlOrEmptySchema.optional(),
+    // Category Pick: a letter "A"–"J", or null/"" to clear. The raw
+    // value is validated in the handler so a bad letter answers
+    // 400 INVALID_CATEGORY rather than a generic validation error.
+    category: z.union([z.string(), z.null()]).optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: "At least one field is required.",
@@ -5927,6 +6151,23 @@ app.patch(
       const updates = { ...data };
       if (updates.image !== undefined)
         updates.image = nullIfEmpty(updates.image);
+      if (updates.category !== undefined) {
+        if (
+          updates.category !== null &&
+          String(updates.category).trim() !== ""
+        ) {
+          const normalized = normalizePlayerCategory(updates.category);
+          if (!normalized) {
+            return res.status(400).json({
+              code: "INVALID_CATEGORY",
+              message: "Category must be a single letter from A to J.",
+            });
+          }
+          updates.category = normalized;
+        } else {
+          updates.category = null;
+        }
+      }
       await db
         .collection("user")
         .updateOne({ _id: target._id }, { $set: updates });
