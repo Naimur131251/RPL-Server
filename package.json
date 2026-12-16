@@ -15,7 +15,10 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "node --watch index.js",
+    "start": "node index.js",
+    "create-indexes": "node index.js --create-indexes",
+    "test:smoke": "node test/smoke.mjs"
   },
   "keywords": [],
   "author": "",

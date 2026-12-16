@@ -1233,6 +1233,29 @@ async function loadTeamMap(db) {
   return map;
 }
 
+/**
+ * Team map for DISPLAY joins (matches / leaderboards). Live team docs
+ * win; when a referenced team was deleted, fall back to the name/logo
+ * snapshot stored on its standings rows so old fixtures and player
+ * rows keep a readable team name instead of "—".
+ */
+async function loadTeamDisplayMap(db) {
+  const map = await loadTeamMap(db);
+  const standings = await db.collection("standings").find({}).toArray();
+  for (const row of standings) {
+    if (row.teamId == null) continue;
+    const key = String(row.teamId);
+    if (!map.has(key) && row.teamName) {
+      map.set(key, {
+        _id: key,
+        name: row.teamName,
+        logoUrl: row.teamLogoUrl ?? null,
+      });
+    }
+  }
+  return map;
+}
+
 async function loadTournamentMap(db) {
   const tournaments = await db.collection("tournaments").find({}).toArray();
   const map = new Map();
@@ -1288,8 +1311,24 @@ function publicMatch(m, { teamMap, tournamentMap, verifiedResult }) {
       (m.tournamentId != null &&
         tournamentMap.get(String(m.tournamentId))?.name) ??
       null,
-    teamA: teamBrief(m.teamAId != null ? teamMap.get(String(m.teamAId)) : null),
-    teamB: teamBrief(m.teamBId != null ? teamMap.get(String(m.teamBId)) : null),
+    teamA:
+      teamBrief(m.teamAId != null ? teamMap.get(String(m.teamAId)) : null) ??
+      (m.teamAId != null
+        ? {
+            id: String(m.teamAId),
+            name: m.teamAName ?? null,
+            logoUrl: m.teamALogoUrl ?? null,
+          }
+        : null),
+    teamB:
+      teamBrief(m.teamBId != null ? teamMap.get(String(m.teamBId)) : null) ??
+      (m.teamBId != null
+        ? {
+            id: String(m.teamBId),
+            name: m.teamBName ?? null,
+            logoUrl: m.teamBLogoUrl ?? null,
+          }
+        : null),
     date: m.date ?? null,
     time: m.time ?? null,
     venue: m.venue ?? null,
@@ -1309,7 +1348,7 @@ function publicMatch(m, { teamMap, tournamentMap, verifiedResult }) {
 }
 
 async function shapeMatches(db, matches) {
-  const teamMap = await loadTeamMap(db);
+  const teamMap = await loadTeamDisplayMap(db);
   const tournamentMap = await loadTournamentMap(db);
   const resultsByMatch = await getVerifiedResultsByMatch(
     db,
@@ -2825,7 +2864,7 @@ app.get("/public/leaderboards", async (req, res) => {
   if (dbNotConfigured(res)) return;
   try {
     const db = await getDb();
-    const teamMap = await loadTeamMap(db);
+    const teamMap = await loadTeamDisplayMap(db);
     const users = await db.collection("user").find({}).toArray();
     const userMap = new Map(users.map((u) => [String(u._id), u]));
     const matchDocs = await db.collection("matches").find({}).toArray();
@@ -3020,16 +3059,37 @@ app.get("/public/home", async (_req, res) => {
         };
       });
 
+    // Standings preview: start from the same default the /standings
+    // page uses (most recent visible tournament), but skip ahead to
+    // the next tournament that actually has a table — the featured /
+    // upcoming tournament often has no results yet and would show a
+    // single zero row while /standings shows the real table.
     let standingsPreview = [];
-    const standingsTournamentId = featured
-      ? idOf(featured)
-      : visible.length
-        ? idOf(visible[visible.length - 1])
-        : null;
-    if (standingsTournamentId) {
-      standingsPreview = (
-        await computeStandings(db, standingsTournamentId)
-      ).slice(0, 5);
+    const standingsCandidates = [...visible].sort((a, b) =>
+      String(b.startDate ?? b.createdAt ?? "").localeCompare(
+        String(a.startDate ?? a.createdAt ?? ""),
+      ),
+    );
+    if (featured) {
+      const featuredId = idOf(featured);
+      const idx = standingsCandidates.findIndex(
+        (t) => idOf(t) === featuredId,
+      );
+      if (idx > 1) {
+        const [f] = standingsCandidates.splice(idx, 1);
+        standingsCandidates.splice(1, 0, f);
+      }
+    }
+    for (const candidate of standingsCandidates) {
+      const rows = await computeStandings(db, idOf(candidate));
+      const hasData =
+        rows.length > 1 ||
+        rows.some((row) => (row.played ?? 0) > 0 || (row.points ?? 0) > 0);
+      if (hasData) {
+        standingsPreview = rows.slice(0, 5);
+        break;
+      }
+      if (standingsPreview.length === 0) standingsPreview = rows.slice(0, 5);
     }
 
     const latestAnnouncements = await getPublishedAnnouncements(db, 3);
@@ -7314,6 +7374,12 @@ app.post(
         kind: tournament ? "tournament" : "normal",
         teamAId: idOf(teamA),
         teamBId: idOf(teamB),
+        // Name/logo snapshots: if a team is later deleted, old
+        // fixtures still display who played instead of "—".
+        teamAName: teamA.name ?? null,
+        teamBName: teamB.name ?? null,
+        teamALogoUrl: teamA.logoUrl ?? null,
+        teamBLogoUrl: teamB.logoUrl ?? null,
         date: data.date,
         time: data.time ?? null,
         venue: data.venue ?? null,
@@ -7541,6 +7607,10 @@ app.patch(
           }
           updates.teamAId = idOf(teamA);
           updates.teamBId = idOf(teamB);
+          updates.teamAName = teamA.name ?? null;
+          updates.teamBName = teamB.name ?? null;
+          updates.teamALogoUrl = teamA.logoUrl ?? null;
+          updates.teamBLogoUrl = teamB.logoUrl ?? null;
         }
         if (teamsChanging) {
           const effectiveTournamentId =
