@@ -1755,7 +1755,7 @@ app.get("/public/teams", async (req, res) => {
     for (const team of teams) {
       const playerCount = await db
         .collection("user")
-        .countDocuments({ teamId: idOf(team) });
+        .countDocuments({ teamId: { $in: idCandidates(idOf(team)) } });
       shaped.push({
         id: idOf(team),
         name: team.name ?? null,
@@ -1785,7 +1785,7 @@ app.get("/public/teams/:id", async (req, res) => {
 
     const rosterDocs = await db
       .collection("user")
-      .find({ teamId })
+      .find({ teamId: { $in: idCandidates(teamId) } })
       .project({
         name: 1,
         position: 1,
@@ -1810,7 +1810,7 @@ app.get("/public/teams/:id", async (req, res) => {
     const tournamentMap = await loadTournamentMap(db);
     const registrations = await db
       .collection("registrations")
-      .find({ teamId, status: "approved" })
+      .find({ teamId: { $in: idCandidates(teamId) }, status: "approved" })
       .toArray();
     const participation = registrations.map((reg) => {
       const t =
@@ -3012,9 +3012,15 @@ app.get("/public/home", async (_req, res) => {
           String(b.startDate ?? "9999"),
         ),
       );
+    const latestVisible = [...visible].sort((a, b) =>
+      String(b.startDate ?? b.createdAt ?? "").localeCompare(
+        String(a.startDate ?? a.createdAt ?? ""),
+      ),
+    )[0];
     const featured =
       upcoming.find((t) => t.status === "registration_open") ??
       upcoming[0] ??
+      latestVisible ??
       null;
 
     const allMatches = await db.collection("matches").find({}).toArray();
@@ -5918,18 +5924,109 @@ function shapeAdminUser(user, teamMap) {
 
 /** Activity-log shape. Details are returned exactly as stored — the
  *  writers in this codebase never put emails/phones in details. */
-function shapeActivityLog(log, { includeDetails = true } = {}) {
+function shapeActivityLog(log, { includeDetails = true, names = null } = {}) {
   const shaped = {
     id: idOf(log),
     actorId: log.actorId != null ? String(log.actorId) : null,
+    actorName: names?.actorName ?? null,
     actorRole: log.actorRole ?? null,
     action: log.action ?? null,
     targetType: log.targetType ?? null,
     targetId: log.targetId != null ? String(log.targetId) : null,
+    targetName: names?.targetName ?? null,
     createdAt: log.createdAt ?? null,
   };
   if (includeDetails) shaped.details = log.details ?? {};
   return shaped;
+}
+
+const ACTIVITY_TARGET_COLLECTIONS = {
+  user: "user",
+  team: "teams",
+  tournament: "tournaments",
+  announcement: "announcements",
+  match: "matches",
+  application: "registrations",
+  result: "results",
+  report: "reports",
+};
+
+function activityDocName(doc, targetType) {
+  if (!doc) return null;
+  if (targetType === "match") {
+    const a = doc.teamAName ?? doc.teamA?.name ?? null;
+    const b = doc.teamBName ?? doc.teamB?.name ?? null;
+    if (a && b) return `${a} vs ${b}`;
+  }
+  return (
+    doc.name ??
+    doc.title ??
+    doc.teamName ??
+    doc.tournamentName ??
+    doc.playerName ??
+    null
+  );
+}
+
+/**
+ * Shape activity logs with human-readable actor/target names.
+ * Lookups are batched per collection; deleted targets fall back to
+ * a name snapshot in details when the writer stored one.
+ */
+async function shapeActivityLogs(db, logs, options = {}) {
+  const actorIds = [
+    ...new Set(logs.map((log) => log.actorId).filter((id) => id != null).map(String)),
+  ];
+  const actorDocs = actorIds.length
+    ? await db
+        .collection("user")
+        .find({ _id: { $in: actorIds.flatMap((id) => idCandidates(id)) } })
+        .project({ name: 1 })
+        .toArray()
+    : [];
+  const actorNames = new Map(actorDocs.map((doc) => [String(doc._id), doc.name ?? null]));
+
+  const targetIdsByType = new Map();
+  for (const log of logs) {
+    if (log.targetId == null || !ACTIVITY_TARGET_COLLECTIONS[log.targetType]) continue;
+    const ids = targetIdsByType.get(log.targetType) ?? new Set();
+    ids.add(String(log.targetId));
+    targetIdsByType.set(log.targetType, ids);
+  }
+  const targetNames = new Map();
+  await Promise.all(
+    [...targetIdsByType.entries()].map(async ([targetType, ids]) => {
+      const docs = await db
+        .collection(ACTIVITY_TARGET_COLLECTIONS[targetType])
+        .find({ _id: { $in: [...ids].flatMap((id) => idCandidates(id)) } })
+        .toArray();
+      for (const doc of docs) {
+        targetNames.set(`${targetType}:${String(doc._id)}`, activityDocName(doc, targetType));
+      }
+    }),
+  );
+
+  return logs.map((log) => {
+    const details = log.details ?? {};
+    const detailName =
+      details.name ??
+      details.title ??
+      details.teamName ??
+      details.tournamentName ??
+      details.playerName ??
+      null;
+    return shapeActivityLog(log, {
+      ...options,
+      names: {
+        actorName:
+          log.actorId != null ? (actorNames.get(String(log.actorId)) ?? null) : null,
+        targetName:
+          (log.targetId != null
+            ? targetNames.get(`${log.targetType}:${String(log.targetId)}`)
+            : null) ?? detailName,
+      },
+    });
+  });
 }
 
 /** ?page= (default 1) / ?limit= (default 20, max 100) parsing. */
@@ -6008,9 +6105,9 @@ app.get("/admin/stats", verifyJWT, requireRole("admin"), async (req, res) => {
         pendingSquadRequests,
       },
       upcomingMatches: await shapeMatches(db, upcoming),
-      recentActivities: recentDocs.map((log) =>
-        shapeActivityLog(log, { includeDetails: false }),
-      ),
+      recentActivities: await shapeActivityLogs(db, recentDocs, {
+        includeDetails: false,
+      }),
     });
   } catch (error) {
     console.error("[admin stats] failed:", error);
@@ -6115,13 +6212,13 @@ app.get(
         ),
         "createdAt",
       )
-        .slice(0, 10)
-        .map((log) => shapeActivityLog(log));
+        .slice(0, 10);
+      const shapedRecentActivity = await shapeActivityLogs(db, recentActivity);
 
       return res.status(200).json({
         user: shapeAdminUser(user, teamMap),
         participation,
-        recentActivity,
+        recentActivity: shapedRecentActivity,
       });
     } catch (error) {
       console.error("[admin user details] failed:", error);
@@ -6867,9 +6964,7 @@ app.get(
       const total = logs.length;
       const { page, limit, skip } = parsePagination(req);
       return res.status(200).json({
-        logs: logs
-          .slice(skip, skip + limit)
-          .map((log) => shapeActivityLog(log)),
+        logs: await shapeActivityLogs(db, logs.slice(skip, skip + limit)),
         total,
         page,
         limit,
