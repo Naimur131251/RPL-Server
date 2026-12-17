@@ -351,8 +351,6 @@ function publicUser(user) {
     phoneNumber: user.phoneNumber ?? null,
     roles: user.roles ?? ["player"],
     teamId: user.teamId ?? null,
-    // Pack 19: public playing style (see PLAY_STYLES in section 8c).
-    playStyle: normalizePlayStyle(user.playStyle),
   };
 }
 
@@ -972,7 +970,6 @@ app.get("/auth/me", verifyJWT, async (req, res) => {
         email: user.email ?? null,
         roles: user.roles ?? ["player"],
         teamId: user.teamId ?? null,
-        playStyle: normalizePlayStyle(user.playStyle),
         status: user.status ?? "active",
       },
     });
@@ -1797,7 +1794,6 @@ app.get("/public/teams/:id", async (req, res) => {
         battingStyle: 1,
         bowlingStyle: 1,
         jerseyNumber: 1,
-        playStyle: 1,
         category: 1,
       })
       .toArray();
@@ -1810,7 +1806,6 @@ app.get("/public/teams/:id", async (req, res) => {
       battingStyle: u.battingStyle ?? null,
       bowlingStyle: u.bowlingStyle ?? null,
       jerseyNumber: u.jerseyNumber ?? null,
-      playStyle: normalizePlayStyle(u.playStyle),
       category: u.category ?? null,
     }));
 
@@ -2706,7 +2701,6 @@ function publicStatsPlayer(user, team) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
-    playStyle: normalizePlayStyle(user.playStyle),
     teamId: user.teamId != null ? String(user.teamId) : null,
     teamName: team?.name ?? null,
     teamLogoUrl: team?.logoUrl ?? null,
@@ -3219,19 +3213,7 @@ function isAdmin(req) {
 
 const ALL_ROLES = ["admin", "captain", "moderator", "player"];
 
-// --- Pack 19: playStyle + team payment constants ------------------------------
-
-/**
- * A player's public playing style (user.playStyle). One of these four
- * values, or null when unset. Set by the player (PATCH /profile) or an
- * admin (PATCH /admin/users/:id); shown in every player serializer.
- */
-const PLAY_STYLES = ["all_rounder", "batter", "bowler", "wicket_keeper"];
-
-/** A stored playStyle value -> a valid PLAY_STYLES entry or null. */
-function normalizePlayStyle(value) {
-  return PLAY_STYLES.includes(value) ? value : null;
-}
+// --- Pack 19: team payment constants ---------------------------------------
 
 /** Team payment amounts are whole taka, 0..100000 (Pack 19, section 8m). */
 const PAYMENT_AMOUNT_MAX = 100000;
@@ -3251,7 +3233,6 @@ function shapeSquadUser(
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
-    playStyle: normalizePlayStyle(user.playStyle),
     category: user.category ?? null,
     roles: user.roles ?? ["player"],
     status: user.status ?? "active",
@@ -4820,7 +4801,6 @@ function shapePlayer(user, teamMap, { includeEmail = false } = {}) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
-    playStyle: normalizePlayStyle(user.playStyle),
     category: user.category ?? null,
     roles: user.roles ?? ["player"],
     teamId: user.teamId ?? null,
@@ -6003,7 +5983,6 @@ function shapeAdminUser(user, teamMap) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
-    playStyle: normalizePlayStyle(user.playStyle),
     category: user.category ?? null,
     roles: user.roles ?? ["player"],
     status: user.status ?? "active",
@@ -6465,9 +6444,6 @@ const adminPatchUserSchema = z
     // value is validated in the handler so a bad letter answers
     // 400 INVALID_CATEGORY rather than a generic validation error.
     category: z.union([z.string(), z.null()]).optional(),
-    // Pack 19: playing style, or null/"" to clear. Validated in the
-    // handler so a bad value answers 400 INVALID_PLAY_STYLE.
-    playStyle: z.union([z.string(), z.null()]).optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: "At least one field is required.",
@@ -6503,24 +6479,6 @@ app.patch(
           updates.category = normalized;
         } else {
           updates.category = null;
-        }
-      }
-      if (updates.playStyle !== undefined) {
-        if (
-          updates.playStyle !== null &&
-          String(updates.playStyle).trim() !== ""
-        ) {
-          const normalized = normalizePlayStyle(updates.playStyle);
-          if (!normalized) {
-            return res.status(400).json({
-              code: "INVALID_PLAY_STYLE",
-              message:
-                "playStyle must be one of: all_rounder, batter, bowler, wicket_keeper (or null to clear).",
-            });
-          }
-          updates.playStyle = normalized;
-        } else {
-          updates.playStyle = null;
         }
       }
       await db
@@ -10195,14 +10153,7 @@ app.post(
 );
 
 // ---------------------------------------------------------------------------
-// 8m. Pack 19 — playStyle self-update + team payment status.
-//
-// PLAYSTYLE: user.playStyle is one of PLAY_STYLES or null (public info,
-// present in every player serializer). A player sets their own here
-// (PATCH /profile); an admin sets anyone's via PATCH /admin/users/:id.
-// NOTE: the rest of the profile (name/position/...) is edited through
-// Better Auth updateUser on the client, which has no playStyle field —
-// this endpoint exists so playStyle gets server-side validation.
+// 8m. Pack 19 — team payment status.
 //
 // TEAM PAYMENTS: how much taka a player has given his captain.
 //   team_payments    { teamId, playerId, captainId, amount, updatedBy,
@@ -10282,7 +10233,7 @@ function shapePaymentRequest(doc, player = null, paymentMap = null) {
     playerName: player?.name ?? null,
     playerImage: player?.image ?? null,
     category: player?.category ?? null,
-    playStyle: normalizePlayStyle(player?.playStyle),
+    position: player?.position ?? null,
     amount: doc.amount ?? 0,
     status: doc.status ?? "pending",
     createdAt: doc.createdAt ?? null,
@@ -10342,63 +10293,6 @@ function isPaymentTeamMember(team, player) {
     sameId(player.teamId, idOf(team)) || sameId(team.captainId, player._id)
   );
 }
-
-/**
- * PATCH /profile — set your own playStyle.
- * Body: { playStyle: "all_rounder"|"batter"|"bowler"|"wicket_keeper"|null }
- * (null or "" clears). Anything else -> 400 INVALID_PLAY_STYLE.
- * Answers { user: { id, playStyle } }.
- */
-app.patch(
-  "/profile",
-  verifyJWT,
-  requireRole(...ALL_ROLES),
-  async (req, res) => {
-    const body = req.body ?? {};
-    if (!Object.prototype.hasOwnProperty.call(body, "playStyle")) {
-      return res.status(400).json({
-        code: "INVALID_PLAY_STYLE",
-        message:
-          "playStyle is required: all_rounder, batter, bowler, wicket_keeper, or null to clear.",
-      });
-    }
-    const raw = body.playStyle;
-    let playStyle;
-    if (raw === null || raw === "") {
-      playStyle = null;
-    } else if (PLAY_STYLES.includes(raw)) {
-      playStyle = raw;
-    } else {
-      return res.status(400).json({
-        code: "INVALID_PLAY_STYLE",
-        message:
-          "playStyle must be one of: all_rounder, batter, bowler, wicket_keeper (or null to clear).",
-      });
-    }
-    try {
-      const db = await getDb();
-      const user = await loadFreshUser(req);
-      if (!user) {
-        return res.status(401).json({
-          code: "UNAUTHORIZED",
-          message: "User no longer exists.",
-        });
-      }
-      await db
-        .collection("user")
-        .updateOne({ _id: user._id }, { $set: { playStyle } });
-      return res
-        .status(200)
-        .json({ user: { id: String(user._id), playStyle } });
-    } catch (error) {
-      console.error("[profile playStyle] failed:", error);
-      return res.status(500).json({
-        code: "SERVER_ERROR",
-        message: "Could not update your play style.",
-      });
-    }
-  },
-);
 
 /**
  * PATCH /teams/:teamId/members/:playerId/payment — the team's captain
@@ -10579,7 +10473,7 @@ app.post(
 /**
  * GET /teams/:teamId/payment-requests — the team's captain (or an
  * admin) lists pending requests, oldest first, each with the player's
- * name/image/category/playStyle and currentAmountPaid.
+ * name/image/category/position and currentAmountPaid.
  * Answers { paymentRequests: [...] }.
  */
 app.get(

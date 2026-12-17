@@ -103,8 +103,7 @@ async function main() {
       ["GET", "/reports"],
       ["GET", "/captain/dashboard"],
       ["GET", "/moderator/dashboard"],
-      // Pack 19 — playStyle + team payments.
-      ["PATCH", "/profile"],
+      // Pack 19 — team payments.
       ["PATCH", "/teams/x/members/y/payment"],
       ["POST", "/teams/x/payment-requests"],
       ["GET", "/teams/x/payment-requests"],
