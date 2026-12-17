@@ -103,6 +103,13 @@ async function main() {
       ["GET", "/reports"],
       ["GET", "/captain/dashboard"],
       ["GET", "/moderator/dashboard"],
+      // Pack 19 — playStyle + team payments.
+      ["PATCH", "/profile"],
+      ["PATCH", "/teams/x/members/y/payment"],
+      ["POST", "/teams/x/payment-requests"],
+      ["GET", "/teams/x/payment-requests"],
+      ["POST", "/payment-requests/x/approve"],
+      ["POST", "/payment-requests/x/reject"],
     ];
     for (const [method, path] of protectedEndpoints) {
       const res = await fetch(`${base}${path}`, { method });

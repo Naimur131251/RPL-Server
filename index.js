@@ -351,6 +351,8 @@ function publicUser(user) {
     phoneNumber: user.phoneNumber ?? null,
     roles: user.roles ?? ["player"],
     teamId: user.teamId ?? null,
+    // Pack 19: public playing style (see PLAY_STYLES in section 8c).
+    playStyle: normalizePlayStyle(user.playStyle),
   };
 }
 
@@ -970,6 +972,7 @@ app.get("/auth/me", verifyJWT, async (req, res) => {
         email: user.email ?? null,
         roles: user.roles ?? ["player"],
         teamId: user.teamId ?? null,
+        playStyle: normalizePlayStyle(user.playStyle),
         status: user.status ?? "active",
       },
     });
@@ -1794,6 +1797,8 @@ app.get("/public/teams/:id", async (req, res) => {
         battingStyle: 1,
         bowlingStyle: 1,
         jerseyNumber: 1,
+        playStyle: 1,
+        category: 1,
       })
       .toArray();
     const roster = rosterDocs.map((u) => ({
@@ -1805,6 +1810,8 @@ app.get("/public/teams/:id", async (req, res) => {
       battingStyle: u.battingStyle ?? null,
       bowlingStyle: u.bowlingStyle ?? null,
       jerseyNumber: u.jerseyNumber ?? null,
+      playStyle: normalizePlayStyle(u.playStyle),
+      category: u.category ?? null,
     }));
 
     const tournamentMap = await loadTournamentMap(db);
@@ -2699,6 +2706,7 @@ function publicStatsPlayer(user, team) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
+    playStyle: normalizePlayStyle(user.playStyle),
     teamId: user.teamId != null ? String(user.teamId) : null,
     teamName: team?.name ?? null,
     teamLogoUrl: team?.logoUrl ?? null,
@@ -3211,6 +3219,23 @@ function isAdmin(req) {
 
 const ALL_ROLES = ["admin", "captain", "moderator", "player"];
 
+// --- Pack 19: playStyle + team payment constants ------------------------------
+
+/**
+ * A player's public playing style (user.playStyle). One of these four
+ * values, or null when unset. Set by the player (PATCH /profile) or an
+ * admin (PATCH /admin/users/:id); shown in every player serializer.
+ */
+const PLAY_STYLES = ["all_rounder", "batter", "bowler", "wicket_keeper"];
+
+/** A stored playStyle value -> a valid PLAY_STYLES entry or null. */
+function normalizePlayStyle(value) {
+  return PLAY_STYLES.includes(value) ? value : null;
+}
+
+/** Team payment amounts are whole taka, 0..100000 (Pack 19, section 8m). */
+const PAYMENT_AMOUNT_MAX = 100000;
+
 // --- Phase 6 shaping helpers -------------------------------------------------
 
 function shapeSquadUser(
@@ -3226,6 +3251,7 @@ function shapeSquadUser(
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
+    playStyle: normalizePlayStyle(user.playStyle),
     category: user.category ?? null,
     roles: user.roles ?? ["player"],
     status: user.status ?? "active",
@@ -3489,18 +3515,81 @@ app.get(
         .collection("team_memberships")
         .countDocuments({ teamId: { $in: idCandidates(teamId) } });
 
+      // Pack 19 — team payment privacy. A member's amountPaid is
+      // visible ONLY to an admin, this team's captain, or that member
+      // themself; for everyone else the field is omitted entirely
+      // (never null/0, so its absence leaks nothing). Membership for
+      // payments = user.teamId is this team OR the viewer is the
+      // team's captainId (the captain counts as a member even if his
+      // own teamId lags, like teamMemberIds in section 8j).
+      const viewerUserId = String(req.user.userId);
+      const viewerIsTeamCaptain = sameId(team.captainId, viewerUserId);
+      const viewerIsTeamMember =
+        viewerIsTeamCaptain || sameId(req.user.teamId, teamId);
+      const canSeeAllPayments = includeContact || viewerIsTeamCaptain;
+      let paymentMap = new Map();
+      let pendingPaymentRequests = null;
+      let myPayment = null;
+      if (canSeeAllPayments || viewerIsTeamMember) {
+        paymentMap = await loadTeamPaymentMap(db, teamId);
+      }
+      if (canSeeAllPayments) {
+        pendingPaymentRequests = await shapePaymentRequests(
+          db,
+          await loadPendingPaymentRequests(db, teamId),
+          paymentMap,
+        );
+      }
+      if (viewerIsTeamMember) {
+        const myPending = await db.collection("payment_requests").findOne({
+          teamId: { $in: idCandidates(teamId) },
+          playerId: { $in: idCandidates(viewerUserId) },
+          status: "pending",
+        });
+        myPayment = {
+          amountPaid: paymentMap.get(viewerUserId) ?? 0,
+          pendingRequest: myPending
+            ? {
+                id: idOf(myPending),
+                amount: myPending.amount ?? 0,
+                createdAt: myPending.createdAt ?? null,
+              }
+            : null,
+        };
+      }
+      const withAmountPaid = (shaped, userDoc) => {
+        if (canSeeAllPayments || sameId(userDoc._id, viewerUserId)) {
+          shaped.amountPaid = paymentMap.get(String(userDoc._id)) ?? 0;
+        }
+        return shaped;
+      };
+
       return res.status(200).json({
         team: {
           ...(await shapeTeam(db, team)),
           updatedAt: team.updatedAt ?? null,
         },
         squad: squadDocs.map((u) =>
-          shapeSquadUser(u, { includeContact, includePhone }),
+          withAmountPaid(
+            shapeSquadUser(u, { includeContact, includePhone }),
+            u,
+          ),
         ),
         captain: captainDoc
-          ? shapeSquadUser(captainDoc, { includeContact, includePhone })
+          ? withAmountPaid(
+              shapeSquadUser(captainDoc, { includeContact, includePhone }),
+              captainDoc,
+            )
           : null,
         membershipHistoryCount,
+        // Pack 19: present only for the viewers described above.
+        ...(myPayment ? { myPayment } : {}),
+        ...(pendingPaymentRequests
+          ? {
+              pendingPaymentRequests,
+              pendingPaymentRequestCount: pendingPaymentRequests.length,
+            }
+          : {}),
       });
     } catch (error) {
       console.error("[team details] failed:", error);
@@ -4731,6 +4820,7 @@ function shapePlayer(user, teamMap, { includeEmail = false } = {}) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
+    playStyle: normalizePlayStyle(user.playStyle),
     category: user.category ?? null,
     roles: user.roles ?? ["player"],
     teamId: user.teamId ?? null,
@@ -5913,6 +6003,7 @@ function shapeAdminUser(user, teamMap) {
     battingStyle: user.battingStyle ?? null,
     bowlingStyle: user.bowlingStyle ?? null,
     jerseyNumber: user.jerseyNumber ?? null,
+    playStyle: normalizePlayStyle(user.playStyle),
     category: user.category ?? null,
     roles: user.roles ?? ["player"],
     status: user.status ?? "active",
@@ -6374,6 +6465,9 @@ const adminPatchUserSchema = z
     // value is validated in the handler so a bad letter answers
     // 400 INVALID_CATEGORY rather than a generic validation error.
     category: z.union([z.string(), z.null()]).optional(),
+    // Pack 19: playing style, or null/"" to clear. Validated in the
+    // handler so a bad value answers 400 INVALID_PLAY_STYLE.
+    playStyle: z.union([z.string(), z.null()]).optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: "At least one field is required.",
@@ -6409,6 +6503,24 @@ app.patch(
           updates.category = normalized;
         } else {
           updates.category = null;
+        }
+      }
+      if (updates.playStyle !== undefined) {
+        if (
+          updates.playStyle !== null &&
+          String(updates.playStyle).trim() !== ""
+        ) {
+          const normalized = normalizePlayStyle(updates.playStyle);
+          if (!normalized) {
+            return res.status(400).json({
+              code: "INVALID_PLAY_STYLE",
+              message:
+                "playStyle must be one of: all_rounder, batter, bowler, wicket_keeper (or null to clear).",
+            });
+          }
+          updates.playStyle = normalized;
+        } else {
+          updates.playStyle = null;
         }
       }
       await db
@@ -9857,6 +9969,23 @@ const PUSH_TEXT = {
     bn: "{teamName} দলে {playerName}-এর অনুরোধ: {decision}",
     en: "Request for {playerName} to join {teamName}: {decision}",
   },
+  // Pack 19 — team payment status.
+  payment_updated: {
+    bn: "{teamName} দলে আপনার জমা টাকার পরিমাণ এখন {amount} টাকা।",
+    en: "Your paid amount for {teamName} is now {amount} tk.",
+  },
+  payment_request: {
+    bn: "{playerName} {teamName} দলের জন্য {amount} টাকা জমা দেওয়ার অনুরোধ পাঠিয়েছেন।",
+    en: "{playerName} requested to record {amount} tk as paid for {teamName}.",
+  },
+  payment_approved: {
+    bn: "{teamName} দলে আপনার {amount} টাকার পেমেন্ট অনুমোদিত হয়েছে।",
+    en: "Your payment of {amount} tk for {teamName} was approved.",
+  },
+  payment_rejected: {
+    bn: "{teamName} দলে আপনার {amount} টাকার পেমেন্ট অনুরোধ প্রত্যাখ্যাত হয়েছে।",
+    en: "Your payment request of {amount} tk for {teamName} was rejected.",
+  },
 };
 
 const PUSH_FALLBACK_BODY = {
@@ -10066,6 +10195,548 @@ app.post(
 );
 
 // ---------------------------------------------------------------------------
+// 8m. Pack 19 — playStyle self-update + team payment status.
+//
+// PLAYSTYLE: user.playStyle is one of PLAY_STYLES or null (public info,
+// present in every player serializer). A player sets their own here
+// (PATCH /profile); an admin sets anyone's via PATCH /admin/users/:id.
+// NOTE: the rest of the profile (name/position/...) is edited through
+// Better Auth updateUser on the client, which has no playStyle field —
+// this endpoint exists so playStyle gets server-side validation.
+//
+// TEAM PAYMENTS: how much taka a player has given his captain.
+//   team_payments    { teamId, playerId, captainId, amount, updatedBy,
+//                      updatedAt, createdAt } — ONE row per team+player
+//                      (unique index), amount is the current total paid.
+//   payment_requests { teamId, playerId, captainId, amount, status:
+//                      "pending"|"approved"|"rejected", createdAt,
+//                      decidedAt, decidedBy } — a player asks the captain
+//                      to record an amount; approving SETS team_payments
+//                      to the requested amount.
+// Ids are stored as strings; every query is scoped by teamId, so when a
+// player leaves/switches team the old row never surfaces for the new
+// team (it stays as that team's history if he ever rejoins).
+//
+// PRIVACY: amounts are visible only to an admin, the team's captain, or
+// the player themself — enforced in GET /teams/:id (amountPaid omitted
+// entirely for everyone else) and by the ownership checks below. The
+// public API never reads these collections.
+// ---------------------------------------------------------------------------
+
+/** Parse { amount } from a body: whole taka 0..PAYMENT_AMOUNT_MAX, else null. */
+function parsePaymentAmount(body) {
+  const amount = body?.amount;
+  if (
+    typeof amount !== "number" ||
+    !Number.isInteger(amount) ||
+    amount < 0 ||
+    amount > PAYMENT_AMOUNT_MAX
+  ) {
+    return null;
+  }
+  return amount;
+}
+
+function invalidAmount(res) {
+  return res.status(400).json({
+    code: "INVALID_AMOUNT",
+    message: `amount must be an integer between 0 and ${PAYMENT_AMOUNT_MAX}.`,
+  });
+}
+
+/** Map of playerId (string) -> amountPaid for one team (default 0). */
+async function loadTeamPaymentMap(db, teamId) {
+  const docs = await db
+    .collection("team_payments")
+    .find({ teamId: { $in: idCandidates(teamId) } })
+    .toArray();
+  const map = new Map();
+  for (const doc of docs) {
+    map.set(
+      String(doc.playerId),
+      typeof doc.amount === "number" ? doc.amount : 0,
+    );
+  }
+  return map;
+}
+
+/** A team's pending payment requests, oldest first (the captain's queue). */
+async function loadPendingPaymentRequests(db, teamId) {
+  const docs = await db
+    .collection("payment_requests")
+    .find({ teamId: { $in: idCandidates(teamId) }, status: "pending" })
+    .toArray();
+  docs.sort(
+    (a, b) =>
+      new Date(a.createdAt ?? 0).getTime() -
+      new Date(b.createdAt ?? 0).getTime(),
+  );
+  return docs;
+}
+
+function shapePaymentRequest(doc, player = null, paymentMap = null) {
+  const shaped = {
+    id: idOf(doc),
+    teamId: doc.teamId != null ? String(doc.teamId) : null,
+    playerId: doc.playerId != null ? String(doc.playerId) : null,
+    playerName: player?.name ?? null,
+    playerImage: player?.image ?? null,
+    category: player?.category ?? null,
+    playStyle: normalizePlayStyle(player?.playStyle),
+    amount: doc.amount ?? 0,
+    status: doc.status ?? "pending",
+    createdAt: doc.createdAt ?? null,
+    decidedAt: doc.decidedAt ?? null,
+    decidedBy: doc.decidedBy != null ? String(doc.decidedBy) : null,
+  };
+  // The player's currently recorded amount, so the captain can see
+  // what approving would replace. Only added when a map is passed
+  // (captain/admin views).
+  if (paymentMap) {
+    shaped.currentAmountPaid = paymentMap.get(String(doc.playerId)) ?? 0;
+  }
+  return shaped;
+}
+
+async function shapePaymentRequests(db, docs, paymentMap = null) {
+  const shaped = [];
+  for (const doc of docs) {
+    const player = doc.playerId
+      ? await findUserById(db, doc.playerId)
+      : null;
+    shaped.push(shapePaymentRequest(doc, player, paymentMap));
+  }
+  return shaped;
+}
+
+/** Set (upsert) the current paid amount for one team+player. */
+async function upsertTeamPayment(
+  db,
+  { teamId, playerId, captainId, amount, updatedBy, now },
+) {
+  await db.collection("team_payments").updateOne(
+    { teamId: String(teamId), playerId: String(playerId) },
+    {
+      $set: {
+        teamId: String(teamId),
+        playerId: String(playerId),
+        captainId: captainId != null ? String(captainId) : null,
+        amount,
+        updatedBy: String(updatedBy),
+        updatedAt: now,
+      },
+      $setOnInsert: { createdAt: now },
+    },
+    { upsert: true },
+  );
+}
+
+/**
+ * Payment membership: the player's teamId is this team, OR the player
+ * IS the team's captain (captain counts as a member even if his own
+ * teamId lags — same rule as teamMemberIds in section 8j).
+ */
+function isPaymentTeamMember(team, player) {
+  if (!team || !player) return false;
+  return (
+    sameId(player.teamId, idOf(team)) || sameId(team.captainId, player._id)
+  );
+}
+
+/**
+ * PATCH /profile — set your own playStyle.
+ * Body: { playStyle: "all_rounder"|"batter"|"bowler"|"wicket_keeper"|null }
+ * (null or "" clears). Anything else -> 400 INVALID_PLAY_STYLE.
+ * Answers { user: { id, playStyle } }.
+ */
+app.patch(
+  "/profile",
+  verifyJWT,
+  requireRole(...ALL_ROLES),
+  async (req, res) => {
+    const body = req.body ?? {};
+    if (!Object.prototype.hasOwnProperty.call(body, "playStyle")) {
+      return res.status(400).json({
+        code: "INVALID_PLAY_STYLE",
+        message:
+          "playStyle is required: all_rounder, batter, bowler, wicket_keeper, or null to clear.",
+      });
+    }
+    const raw = body.playStyle;
+    let playStyle;
+    if (raw === null || raw === "") {
+      playStyle = null;
+    } else if (PLAY_STYLES.includes(raw)) {
+      playStyle = raw;
+    } else {
+      return res.status(400).json({
+        code: "INVALID_PLAY_STYLE",
+        message:
+          "playStyle must be one of: all_rounder, batter, bowler, wicket_keeper (or null to clear).",
+      });
+    }
+    try {
+      const db = await getDb();
+      const user = await loadFreshUser(req);
+      if (!user) {
+        return res.status(401).json({
+          code: "UNAUTHORIZED",
+          message: "User no longer exists.",
+        });
+      }
+      await db
+        .collection("user")
+        .updateOne({ _id: user._id }, { $set: { playStyle } });
+      return res
+        .status(200)
+        .json({ user: { id: String(user._id), playStyle } });
+    } catch (error) {
+      console.error("[profile playStyle] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not update your play style.",
+      });
+    }
+  },
+);
+
+/**
+ * PATCH /teams/:teamId/members/:playerId/payment — the team's captain
+ * (or an admin) sets how much a member has paid. Body: { amount }.
+ * The player must be a member of the team (409 NOT_IN_TEAM otherwise).
+ * Answers { payment: { teamId, playerId, amountPaid, updatedAt } } and
+ * notifies the player (payment_updated; never the actor themself).
+ */
+app.patch(
+  "/teams/:teamId/members/:playerId/payment",
+  verifyJWT,
+  requireRole(...ALL_ROLES),
+  async (req, res) => {
+    const amount = parsePaymentAmount(req.body);
+    if (amount === null) return invalidAmount(res);
+    try {
+      const db = await getDb();
+      const team = await findDocById(db.collection("teams"), req.params.teamId);
+      if (!team) return res.status(404).json({ code: "NOT_FOUND" });
+      if (!userOwnsTeam(freshActor(req), team)) {
+        return res.status(403).json({
+          code: "FORBIDDEN",
+          message: "Only this team's captain or an admin can set payments.",
+        });
+      }
+      const teamId = idOf(team);
+      const player = await findUserById(db, req.params.playerId);
+      if (!player) return res.status(404).json({ code: "NOT_FOUND" });
+      if (!isPaymentTeamMember(team, player)) {
+        return res.status(409).json({
+          code: "NOT_IN_TEAM",
+          message: "This player is not currently in this team.",
+        });
+      }
+      const now = new Date();
+      await upsertTeamPayment(db, {
+        teamId,
+        playerId: player._id,
+        captainId: team.captainId,
+        amount,
+        updatedBy: req.user.userId,
+        now,
+      });
+      await logActivity(db, req, {
+        action: "team_payment_updated",
+        targetType: "team",
+        targetId: teamId,
+        details: {
+          playerId: String(player._id),
+          playerName: player.name ?? null,
+          amount,
+        },
+      });
+      await notifyUsers(
+        db,
+        [player._id],
+        "payment_updated",
+        { teamId, teamName: team.name ?? null, amount },
+        "/player/team",
+        { relatedType: "team", relatedId: teamId },
+        { excludeId: req.user.userId },
+      );
+      return res.status(200).json({
+        payment: {
+          teamId,
+          playerId: String(player._id),
+          amountPaid: amount,
+          updatedAt: now,
+        },
+      });
+    } catch (error) {
+      console.error("[team payment update] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not update the payment.",
+      });
+    }
+  },
+);
+
+/**
+ * POST /teams/:teamId/payment-requests — a member asks the captain to
+ * record an amount for THEMSELF. Body: { amount }. One pending request
+ * per player per team (409 PAYMENT_REQUEST_PENDING). Notifies the
+ * captain (payment_request). Answers 201 { request }.
+ */
+app.post(
+  "/teams/:teamId/payment-requests",
+  verifyJWT,
+  requireRole(...ALL_ROLES),
+  async (req, res) => {
+    const amount = parsePaymentAmount(req.body);
+    if (amount === null) return invalidAmount(res);
+    try {
+      const db = await getDb();
+      const team = await findDocById(db.collection("teams"), req.params.teamId);
+      if (!team) return res.status(404).json({ code: "NOT_FOUND" });
+      const teamId = idOf(team);
+      const player = await loadFreshUser(req);
+      if (!player) {
+        return res.status(401).json({
+          code: "UNAUTHORIZED",
+          message: "User no longer exists.",
+        });
+      }
+      if (!isPaymentTeamMember(team, player)) {
+        return res.status(403).json({
+          code: "FORBIDDEN",
+          message: "Only a member of this team can send a payment request.",
+        });
+      }
+      const existing = await db.collection("payment_requests").findOne({
+        teamId: { $in: idCandidates(teamId) },
+        playerId: { $in: idCandidates(player._id) },
+        status: "pending",
+      });
+      if (existing) {
+        return res.status(409).json({
+          code: "PAYMENT_REQUEST_PENDING",
+          message:
+            "You already have a pending payment request for this team.",
+          requestId: idOf(existing),
+        });
+      }
+      const now = new Date();
+      const doc = {
+        teamId,
+        playerId: String(player._id),
+        captainId: team.captainId != null ? String(team.captainId) : null,
+        amount,
+        status: "pending",
+        createdAt: now,
+        decidedAt: null,
+        decidedBy: null,
+      };
+      const result = await db.collection("payment_requests").insertOne(doc);
+      const saved = { ...doc, _id: result.insertedId };
+      await logActivity(db, req, {
+        action: "payment_request_created",
+        targetType: "team",
+        targetId: teamId,
+        details: {
+          playerId: String(player._id),
+          playerName: player.name ?? null,
+          amount,
+          requestId: idOf(saved),
+        },
+      });
+      await notifyUsers(
+        db,
+        [team.captainId],
+        "payment_request",
+        {
+          teamId,
+          teamName: team.name ?? null,
+          playerId: String(player._id),
+          playerName: player.name ?? null,
+          amount,
+        },
+        "/captain/team",
+        { relatedType: "team", relatedId: teamId },
+        { excludeId: req.user.userId },
+      );
+      const paymentMap = await loadTeamPaymentMap(db, teamId);
+      return res
+        .status(201)
+        .json({ request: shapePaymentRequest(saved, player, paymentMap) });
+    } catch (error) {
+      console.error("[payment request create] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not send the payment request.",
+      });
+    }
+  },
+);
+
+/**
+ * GET /teams/:teamId/payment-requests — the team's captain (or an
+ * admin) lists pending requests, oldest first, each with the player's
+ * name/image/category/playStyle and currentAmountPaid.
+ * Answers { paymentRequests: [...] }.
+ */
+app.get(
+  "/teams/:teamId/payment-requests",
+  verifyJWT,
+  requireRole(...ALL_ROLES),
+  async (req, res) => {
+    try {
+      const db = await getDb();
+      const team = await findDocById(db.collection("teams"), req.params.teamId);
+      if (!team) return res.status(404).json({ code: "NOT_FOUND" });
+      if (!userOwnsTeam(freshActor(req), team)) {
+        return res.status(403).json({
+          code: "FORBIDDEN",
+          message:
+            "Only this team's captain or an admin can view payment requests.",
+        });
+      }
+      const teamId = idOf(team);
+      const paymentMap = await loadTeamPaymentMap(db, teamId);
+      const paymentRequests = await shapePaymentRequests(
+        db,
+        await loadPendingPaymentRequests(db, teamId),
+        paymentMap,
+      );
+      return res.status(200).json({ paymentRequests });
+    } catch (error) {
+      console.error("[payment requests list] failed:", error);
+      return res.status(500).json({
+        code: "SERVER_ERROR",
+        message: "Could not load payment requests.",
+      });
+    }
+  },
+);
+
+/**
+ * POST /payment-requests/:id/approve and /reject — the team's captain
+ * (or an admin) decides a pending request. Approving SETS the player's
+ * team_payments amount to the requested amount; rejecting leaves it
+ * unchanged. A non-pending request answers 409 ALREADY_DECIDED (the
+ * conditional update also makes a double-decide race safe). The player
+ * is notified (payment_approved / payment_rejected). Answers
+ * { request, amountPaid } with the amount now recorded.
+ */
+async function decidePaymentRequest(req, res, decision) {
+  try {
+    const db = await getDb();
+    const doc = await findDocById(
+      db.collection("payment_requests"),
+      req.params.id,
+    );
+    if (!doc) return res.status(404).json({ code: "NOT_FOUND" });
+    const team = await findDocById(db.collection("teams"), doc.teamId);
+    if (!team) return res.status(404).json({ code: "NOT_FOUND" });
+    if (!userOwnsTeam(freshActor(req), team)) {
+      return res.status(403).json({
+        code: "FORBIDDEN",
+        message:
+          "Only this team's captain or an admin can decide payment requests.",
+      });
+    }
+    if ((doc.status ?? "pending") !== "pending") {
+      return res.status(409).json({
+        code: "ALREADY_DECIDED",
+        message: "This payment request has already been decided.",
+      });
+    }
+    const teamId = idOf(team);
+    const now = new Date();
+    const claimed = await db.collection("payment_requests").updateOne(
+      { _id: doc._id, status: "pending" },
+      {
+        $set: {
+          status: decision,
+          decidedAt: now,
+          decidedBy: String(req.user.userId),
+        },
+      },
+    );
+    if (!claimed.modifiedCount) {
+      return res.status(409).json({
+        code: "ALREADY_DECIDED",
+        message: "This payment request has already been decided.",
+      });
+    }
+    if (decision === "approved") {
+      await upsertTeamPayment(db, {
+        teamId,
+        playerId: doc.playerId,
+        captainId: team.captainId,
+        amount: doc.amount ?? 0,
+        updatedBy: req.user.userId,
+        now,
+      });
+    }
+    const player = doc.playerId
+      ? await findUserById(db, doc.playerId)
+      : null;
+    await logActivity(db, req, {
+      action:
+        decision === "approved"
+          ? "payment_request_approved"
+          : "payment_request_rejected",
+      targetType: "team",
+      targetId: teamId,
+      details: {
+        playerId: doc.playerId != null ? String(doc.playerId) : null,
+        playerName: player?.name ?? null,
+        amount: doc.amount ?? 0,
+        requestId: idOf(doc),
+      },
+    });
+    await notifyUsers(
+      db,
+      [doc.playerId],
+      decision === "approved" ? "payment_approved" : "payment_rejected",
+      { teamId, teamName: team.name ?? null, amount: doc.amount ?? 0 },
+      "/player/team",
+      { relatedType: "team", relatedId: teamId },
+      { excludeId: req.user.userId },
+    );
+    const paymentMap = await loadTeamPaymentMap(db, teamId);
+    const decided = {
+      ...doc,
+      status: decision,
+      decidedAt: now,
+      decidedBy: String(req.user.userId),
+    };
+    return res.status(200).json({
+      request: shapePaymentRequest(decided, player, paymentMap),
+      amountPaid: paymentMap.get(String(doc.playerId)) ?? 0,
+    });
+  } catch (error) {
+    console.error("[payment request decision] failed:", error);
+    return res.status(500).json({
+      code: "SERVER_ERROR",
+      message: "Could not decide the payment request.",
+    });
+  }
+}
+
+app.post(
+  "/payment-requests/:id/approve",
+  verifyJWT,
+  requireRole(...ALL_ROLES),
+  (req, res) => decidePaymentRequest(req, res, "approved"),
+);
+
+app.post(
+  "/payment-requests/:id/reject",
+  verifyJWT,
+  requireRole(...ALL_ROLES),
+  (req, res) => decidePaymentRequest(req, res, "rejected"),
+);
+
+// ---------------------------------------------------------------------------
 // 8k. Phase 12 — JSON 404 for unknown API routes + final error handler.
 // Registered after every route above. Socket.io requests are handled by
 // the Socket.io engine attached to the same HTTP server and never reach
@@ -10118,6 +10789,10 @@ app.use((err, req, res, _next) => {
 //                          unique sparse — offline-send dedupe)
 //      chat_reads:         { userId: 1, groupKey: 1 }     (Round 4,
 //                          unique — one read mark per user+group)
+//      team_payments:      { teamId: 1, playerId: 1 }     (Pack 19,
+//                          unique — one paid-amount row per team+player)
+//      payment_requests:   { teamId: 1, status: 1 }       (Pack 19)
+//      payment_requests:   { playerId: 1, status: 1 }     (Pack 19)
 // ---------------------------------------------------------------------------
 async function createIndexes() {
   if (!MONGODB_URI) {
@@ -10237,6 +10912,24 @@ async function createIndexes() {
     index: await db
       .collection("push_subscriptions")
       .createIndex({ endpoint: 1 }, { unique: true }),
+  });
+  results.push({
+    collection: "team_payments",
+    index: await db
+      .collection("team_payments")
+      .createIndex({ teamId: 1, playerId: 1 }, { unique: true }),
+  });
+  results.push({
+    collection: "payment_requests",
+    index: await db
+      .collection("payment_requests")
+      .createIndex({ teamId: 1, status: 1 }),
+  });
+  results.push({
+    collection: "payment_requests",
+    index: await db
+      .collection("payment_requests")
+      .createIndex({ playerId: 1, status: 1 }),
   });
   for (const result of results) {
     console.log(`[create-indexes] ${result.collection}: ${result.index} ready`);
