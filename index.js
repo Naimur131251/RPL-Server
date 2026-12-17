@@ -558,6 +558,28 @@ async function guardLastAdmin(targetUserId, change = {}) {
   return { blocked: false };
 }
 
+/**
+ * Fixed-admin protection (Coder's rule): an admin whose user
+ * document carries `isFixedAdmin: true` in MongoDB can never lose
+ * the admin role or be blocked/suspended by anyone, including
+ * themselves. Coder sets/removes the flag directly in MongoDB
+ * (Atlas/Compass) on whichever admin account(s) he chooses — there
+ * is deliberately no UI for it. Attempts answer
+ * 403 FIXED_ADMIN_PROTECTED and the client shows the Developer's
+ * funny warning. Admins without the flag stay removable as before;
+ * guardLastAdmin above is untouched. Until the flag is set on an
+ * account, nobody is protected.
+ */
+function isFixedAdmin(user) {
+  return user?.isFixedAdmin === true;
+}
+
+const FIXED_ADMIN_PROTECTED_BODY = {
+  code: "FIXED_ADMIN_PROTECTED",
+  message:
+    "Careful! Try to remove the Developer and you might get removed yourself.",
+};
+
 const DEVICE_TYPES = ["windows_web", "phone"];
 
 /** Shared body validation for /auth/exchange and /auth/swap-device. */
@@ -5988,6 +6010,10 @@ function shapeAdminUser(user, teamMap) {
     jerseyNumber: user.jerseyNumber ?? null,
     category: user.category ?? null,
     roles: user.roles ?? ["player"],
+    // Admin-only surface: lets the UI warn before anyone even tries
+    // to remove a fixed admin (server still enforces it). The flag
+    // itself is set by Coder directly in MongoDB — no UI sets it.
+    isFixedAdmin: isFixedAdmin(user),
     status: user.status ?? "active",
     teamId: user.teamId != null ? String(user.teamId) : null,
     teamName: team?.name ?? null,
@@ -6331,6 +6357,11 @@ app.patch(
       ];
       const from = target.roles ?? ["player"];
       if (from.includes("admin") && !finalRoles.includes("admin")) {
+        // A fixed admin (isFixedAdmin in MongoDB) can never lose the
+        // admin role — not to another admin, not even by their own hand.
+        if (isFixedAdmin(target)) {
+          return res.status(403).json(FIXED_ADMIN_PROTECTED_BODY);
+        }
         const guard = await guardLastAdmin(String(target._id), {
           removingAdminRole: true,
         });
@@ -6363,7 +6394,9 @@ app.patch(
       }
       const updated = await findUserById(db, target._id);
       const teamMap = await loadTeamMap(db);
-      return res.status(200).json({ user: shapeAdminUser(updated, teamMap) });
+      return res.status(200).json({
+        user: shapeAdminUser(updated, teamMap),
+      });
     } catch (error) {
       console.error("[admin user roles] failed:", error);
       return res.status(500).json({
@@ -6398,6 +6431,9 @@ app.patch(
       const target = await findUserById(db, req.params.id);
       if (!target) return res.status(404).json({ code: "NOT_FOUND" });
       const to = data.status;
+      if (to !== "active" && isFixedAdmin(target)) {
+        return res.status(403).json(FIXED_ADMIN_PROTECTED_BODY);
+      }
       if (to !== "active" && String(target._id) === String(req.user.userId)) {
         return res.status(409).json({
           code: "CANNOT_MODIFY_SELF",
@@ -6427,7 +6463,9 @@ app.patch(
       });
       const updated = await findUserById(db, target._id);
       const teamMap = await loadTeamMap(db);
-      return res.status(200).json({ user: shapeAdminUser(updated, teamMap) });
+      return res.status(200).json({
+        user: shapeAdminUser(updated, teamMap),
+      });
     } catch (error) {
       console.error("[admin user status] failed:", error);
       return res.status(500).json({
@@ -6495,7 +6533,9 @@ app.patch(
       });
       const updated = await findUserById(db, target._id);
       const teamMap = await loadTeamMap(db);
-      return res.status(200).json({ user: shapeAdminUser(updated, teamMap) });
+      return res.status(200).json({
+        user: shapeAdminUser(updated, teamMap),
+      });
     } catch (error) {
       console.error("[admin user update] failed:", error);
       return res.status(500).json({
@@ -10862,4 +10902,5 @@ export {
   userOwnsTeam,
   userIsTeamMember,
   guardLastAdmin,
+  isFixedAdmin,
 };
