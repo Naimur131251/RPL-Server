@@ -292,6 +292,292 @@ app.get("/health", async (_req, res) => {
 app.use(generalRateLimiter);
 
 // ---------------------------------------------------------------------------
+// 5b. Google Sheet live sync (backup mirror)
+// ---------------------------------------------------------------------------
+// Mirrors the important collections into Coder's Google Sheet through an
+// Apps Script Web App webhook (see google-sheet-script.gs in the delivery
+// pack). Configured purely by env:
+//   GOOGLE_SHEET_WEBHOOK_URL — the Apps Script Web App URL
+//   GOOGLE_SHEET_SECRET      — shared secret the script checks
+// When either is missing every sync is a silent no-op, so the site works
+// exactly as before. Syncs are fire-and-forget: they NEVER block or fail
+// the user's request; failures are only logged.
+//
+// Triggers: a small middleware watches successful mutations and re-syncs
+// the affected tab row(s) from fresh DB state. Registration happens in
+// the Next.js client (Better Auth), so the reliable server-side moment a
+// new player exists is the first /auth/exchange (login) right after
+// registering — that syncs the Players row. Profile edits made through
+// Better Auth are picked up on the next login/exchange, and the admin
+// "Sync all" button (POST /admin/sheet-sync-all) backfills everything.
+// NO passwords, PIN hashes or tokens are ever sent to the sheet.
+
+const GOOGLE_SHEET_WEBHOOK_URL = process.env.GOOGLE_SHEET_WEBHOOK_URL || "";
+const GOOGLE_SHEET_SECRET = process.env.GOOGLE_SHEET_SECRET || "";
+
+const SHEET_TABS = {
+  Players: [
+    "ID", "Name", "Phone", "Email", "Category", "Position", "Team",
+    "Jersey", "Roles", "Status", "Registered",
+  ],
+  Teams: ["ID", "Name", "Captain", "Players", "Status", "Created"],
+  Tournaments: ["ID", "Name", "Start", "End", "Status", "Champion"],
+  Matches: [
+    "ID", "Tournament", "Team A", "Team B", "Date", "Venue", "Status",
+    "Result",
+  ],
+  Payments: ["ID", "Team", "Player", "Amount (Tk)", "Updated"],
+  Applications: ["ID", "Tournament", "Team", "Status", "Applied"],
+};
+
+function sheetConfigured() {
+  return Boolean(GOOGLE_SHEET_WEBHOOK_URL && GOOGLE_SHEET_SECRET);
+}
+
+function sheetCell(value) {
+  if (value == null) return "";
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return value.join(", ");
+  return String(value);
+}
+
+/** Build every tab's rows (arrays of strings, ID first) from the DB. */
+async function buildSheetRows(db) {
+  const [users, teams, tournaments, matches, payments, regs, results] =
+    await Promise.all([
+      db.collection("user").find({}).toArray(),
+      db.collection("teams").find({}).toArray(),
+      db.collection("tournaments").find({}).toArray(),
+      db.collection("matches").find({}).toArray(),
+      db.collection("team_payments").find({}).toArray(),
+      db.collection("registrations").find({}).toArray(),
+      db.collection("results").find({ status: "verified" }).toArray(),
+    ]);
+  const userById = new Map(users.map((u) => [String(u._id), u]));
+  const teamById = new Map(teams.map((t) => [String(t._id), t]));
+  const tournamentById = new Map(
+    tournaments.map((t) => [String(t._id), t]),
+  );
+  const resultByMatch = new Map(
+    results.map((r) => [String(r.matchId), r]),
+  );
+  const teamName = (id) =>
+    id != null ? (teamById.get(String(id))?.name ?? "") : "";
+  const userName = (id) =>
+    id != null ? (userById.get(String(id))?.name ?? "") : "";
+  const tournamentName = (id) =>
+    id != null ? (tournamentById.get(String(id))?.name ?? "") : "";
+  const playerCount = (teamId) =>
+    users.filter((u) => u.teamId != null && String(u.teamId) === teamId)
+      .length;
+
+  const byCreated = (a, b) =>
+    String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? ""));
+
+  return {
+    Players: [...users].sort(byCreated).map((u) => [
+      String(u._id),
+      sheetCell(u.name),
+      sheetCell(u.phoneNumber),
+      sheetCell(u.email),
+      sheetCell(u.category),
+      sheetCell(u.position),
+      teamName(u.teamId),
+      sheetCell(u.jerseyNumber),
+      sheetCell(u.roles ?? ["player"]),
+      sheetCell(u.status ?? "active"),
+      sheetCell(u.createdAt),
+    ]),
+    Teams: [...teams].sort(byCreated).map((t) => [
+      String(t._id),
+      sheetCell(t.name),
+      userName(t.captainId),
+      String(playerCount(String(t._id))),
+      sheetCell(t.status),
+      sheetCell(t.createdAt),
+    ]),
+    Tournaments: [...tournaments].sort(byCreated).map((t) => [
+      String(t._id),
+      sheetCell(t.name),
+      sheetCell(t.startDate),
+      sheetCell(t.endDate),
+      sheetCell(t.status),
+      sheetCell(
+        t.championTeamName ??
+          (t.championTeamId != null ? teamName(t.championTeamId) : ""),
+      ),
+    ]),
+    Matches: [...matches]
+      .sort((a, b) =>
+        String(a.date ?? "").localeCompare(String(b.date ?? "")),
+      )
+      .map((m) => {
+        const result = resultByMatch.get(String(m._id));
+        const resultText = result
+          ? (result.resultSummary ??
+            (result.winnerTeamId != null
+              ? `${teamName(result.winnerTeamId)} won`
+              : ""))
+          : "";
+        return [
+          String(m._id),
+          tournamentName(m.tournamentId),
+          teamName(m.teamAId) || sheetCell(m.teamAName),
+          teamName(m.teamBId) || sheetCell(m.teamBName),
+          sheetCell(m.date),
+          sheetCell(m.venue),
+          sheetCell(m.status),
+          sheetCell(resultText),
+        ];
+      }),
+    Payments: payments.map((p) => [
+      String(p._id),
+      teamName(p.teamId),
+      userName(p.playerId),
+      sheetCell(p.amount),
+      sheetCell(p.updatedAt),
+    ]),
+    Applications: [...regs].sort(byCreated).map((r) => [
+      String(r._id),
+      tournamentName(r.tournamentId),
+      teamName(r.teamId),
+      sheetCell(r.status),
+      sheetCell(r.createdAt),
+    ]),
+  };
+}
+
+/** POST one payload to the Apps Script webhook. Throws on failure. */
+async function postToSheet(payload) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(GOOGLE_SHEET_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ secret: GOOGLE_SHEET_SECRET, ...payload }),
+      signal: controller.signal,
+      redirect: "follow",
+    });
+    const text = await response.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      /* Apps Script sometimes answers plain text on error */
+    }
+    if (!response.ok || data?.ok !== true) {
+      throw new Error(
+        `sheet webhook failed (${response.status}): ${text.slice(0, 200)}`,
+      );
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Replace whole tabs in the sheet. Awaited only by the admin endpoint. */
+async function syncSheetTabs(tabNames) {
+  const db = await getDb();
+  const allRows = await buildSheetRows(db);
+  const counts = {};
+  for (const tab of tabNames) {
+    await postToSheet({
+      action: "syncAll",
+      tab,
+      headers: SHEET_TABS[tab],
+      rows: allRows[tab],
+    });
+    counts[tab] = allRows[tab].length;
+  }
+  return counts;
+}
+
+/** Fire-and-forget tab refresh; never throws into a user request. */
+function queueSheetSync(tabNames) {
+  if (!sheetConfigured() || tabNames.length === 0) return;
+  syncSheetTabs([...new Set(tabNames)]).catch((error) => {
+    console.error("[google-sheet] sync failed:", error.message);
+  });
+}
+
+/**
+ * Which tabs a successful mutation affects, by method + path. Whole-tab
+ * refresh keeps the sheet exactly mirroring MongoDB (creates, edits,
+ * deletes and membership knock-on effects all land correctly) and the
+ * data is small (hundreds of rows), so this stays cheap.
+ */
+function sheetTabsForRequest(method, path) {
+  if (!["POST", "PATCH", "PUT", "DELETE"].includes(method)) return [];
+  // Login (incl. first login right after registering) + device swap:
+  // the player's row appears / refreshes.
+  if (path === "/auth/exchange" || path === "/auth/swap-device") {
+    return ["Players"];
+  }
+  if (path.startsWith("/admin/users/")) return ["Players", "Teams"];
+  if (path === "/teams" || path.startsWith("/teams/")) {
+    if (path.includes("/payment")) return ["Payments"];
+    return ["Teams", "Players"];
+  }
+  if (path.startsWith("/admin/squad-requests")) return ["Teams", "Players"];
+  if (path === "/tournaments" || path.startsWith("/tournaments/")) {
+    if (path.endsWith("/apply")) return ["Applications"];
+    return ["Tournaments", "Matches", "Applications"];
+  }
+  if (path.startsWith("/admin/applications/")) return ["Applications"];
+  if (path === "/matches" || path.startsWith("/matches/")) {
+    if (path.includes("/scorer/") || path.endsWith("/messages")) return [];
+    return ["Matches"];
+  }
+  if (path === "/results" || path.startsWith("/results/")) {
+    return ["Matches"];
+  }
+  if (path.startsWith("/payment-requests/")) return ["Payments"];
+  return [];
+}
+
+app.use((req, res, next) => {
+  if (sheetConfigured()) {
+    res.on("finish", () => {
+      if (res.statusCode >= 400) return;
+      queueSheetSync(sheetTabsForRequest(req.method, req.path));
+    });
+  }
+  next();
+});
+
+/**
+ * POST /admin/sheet-sync-all — admin only. Pushes the full current data
+ * for every tab (backfill + repair). Answers { counts } or
+ * 503 { code: "SHEET_NOT_CONFIGURED" } when the env vars are unset.
+ */
+app.post(
+  "/admin/sheet-sync-all",
+  verifyJWT,
+  requireRole("admin"),
+  async (_req, res) => {
+    if (!sheetConfigured()) {
+      return res.status(503).json({
+        code: "SHEET_NOT_CONFIGURED",
+        message:
+          "Google Sheet sync is not configured (GOOGLE_SHEET_WEBHOOK_URL / GOOGLE_SHEET_SECRET).",
+      });
+    }
+    try {
+      const counts = await syncSheetTabs(Object.keys(SHEET_TABS));
+      return res.status(200).json({ counts });
+    } catch (error) {
+      console.error("[google-sheet] sync-all failed:", error);
+      return res.status(502).json({
+        code: "SHEET_SYNC_FAILED",
+        message: "Could not reach the Google Sheet webhook.",
+      });
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
 // 6. Phase 3 — session verification, JWT helpers, verifyJWT middleware
 // ---------------------------------------------------------------------------
 
