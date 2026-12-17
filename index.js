@@ -1855,6 +1855,9 @@ app.get("/public/teams/:id", async (req, res) => {
         logoUrl: team.logoUrl ?? null,
         description: team.description ?? null,
         status: team.status ?? null,
+        // captainId lets the public team page pin the captain first
+        // and badge the captain card (id only — no contact details).
+        captainId: team.captainId != null ? String(team.captainId) : null,
         captainName: await publicUserName(db, team.captainId),
       },
       roster,
