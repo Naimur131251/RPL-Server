@@ -1,5 +1,7 @@
 <div align="center">
 
+<!-- <img src="banner.png" alt="RPL — RUET Premier League" width="100%" /> -->
+
 # 🏏 RPL Server — Express API
 
 ### The backend engine of RUET Premier League
@@ -15,6 +17,9 @@ A role-based cricket tournament API powering authentication, teams, tournaments,
 **Part of the RPL Tournament Management System**
 
 Frontend: **`rpl-client`** · Backend: **`rpl-server`**
+
+**🌐 Live Client:** _https://ruet-premier-league.vercel.app_  
+**🌐 Live Server:** _https://rpl-api-lc6k.onrender.com_
 
 </div>
 
@@ -55,7 +60,7 @@ The entire server is organized in one file:
 index.js
 ```
 
-The file contains approximately **9,800 lines**, organized into clearly separated sections for routes, middleware, realtime communication, notifications, and Web Push.
+The file contains approximately **11,200 lines**, organized into clearly separated sections for routes, middleware, realtime communication, notifications, and Web Push.
 
 - No build step
 - No transpiler
@@ -147,6 +152,24 @@ The server shares one MongoDB database with the frontend.
 - Dedicated Captains chat.
 - Membership is derived dynamically from team and role data.
 - No manually maintained chat member lists are required.
+
+</details>
+
+<details>
+<summary><strong>🪪 Player Cards & Payment Tracking</strong></summary>
+
+- Captain-first player cards with sorting by name, position, category (A–J), or amount paid.
+- Captains record how much each player has paid; players can report a payment and request an update.
+- Captain approves or rejects payment requests; amounts stay private to the player, their captain, and admins — never in public responses.
+
+</details>
+
+<details>
+<summary><strong>📊 Google Sheet Live Sync</strong></summary>
+
+- Players, Teams, Tournaments, Matches, Payments, and Applications mirror live to a Google Sheet (one tab each) through an Apps Script webhook.
+- Admin Settings includes a one-click sync-all backfill.
+- Passwords and PINs are never synced; sync stays disabled until the webhook env vars are set.
 
 </details>
 
@@ -303,7 +326,9 @@ Supported match kinds: `tournament` and `normal`.
 
 Admin-only operations include user and role management, team and squad approvals, tournament application decisions, result verification and rejection, reports, `GET /admin/stats`, and activity logs.
 
-**Additional guards:** Last-admin protection and self-modification protection.
+**Additional guards:** Last-admin protection, self-modification protection, and fixed-admin protection — an admin marked `isFixedAdmin` in MongoDB can never be demoted or blocked.
+
+Admin also manages system settings and the Google Sheet sync-all backfill. Team payment endpoints let captains record amounts and approve or reject player payment requests.
 
 </details>
 
@@ -463,6 +488,8 @@ Create a `.env` file in the server project root.
 | `VAPID_PUBLIC_KEY` | Public Web Push VAPID key |
 | `VAPID_PRIVATE_KEY` | Private Web Push VAPID key |
 | `VAPID_SUBJECT` | Web Push contact; defaults to `mailto:admin@rpl.local` |
+| `GOOGLE_SHEET_WEBHOOK_URL` | Apps Script Web App URL for Google Sheet live sync (optional) |
+| `GOOGLE_SHEET_SECRET` | Shared secret checked by the Apps Script webhook (optional) |
 
 > 🔒 **Keep secrets private.** Never commit `.env` or expose `JWT_SECRET`, `VAPID_PRIVATE_KEY`, or database credentials in frontend code.
 
@@ -503,7 +530,7 @@ Use the generated key values. Do not share the private key publicly.
 | `npm start` | Start the server |
 | `npm run dev` | Start with `node --watch` |
 | `npm run create-indexes` | Create or update MongoDB indexes; idempotent |
-| `npm run test:smoke` | Run 22 smoke checks against a test database |
+| `npm run test:smoke` | Run 28 smoke checks against a test database |
 
 ---
 
