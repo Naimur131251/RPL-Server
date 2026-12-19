@@ -691,7 +691,7 @@ function sheetTabsForRequest(method, path) {
   }
   if (path.startsWith("/admin/applications/")) return ["Applications"];
   if (path === "/matches" || path.startsWith("/matches/")) {
-    if (path.includes("/scorer/") || path.endsWith("/messages")) return [];
+    if (path.includes("/scorer/") || path.includes("/streams") || path.endsWith("/messages")) return [];
     // Includes PATCH /matches/:id/score (every ball / undo) and
     // fixture create/update/assign-moderator.
     return ["Matches", "BallByBall", "Batting", "Bowling", "Moderators"];
@@ -2458,6 +2458,358 @@ app.post(
       return res
         .status(500)
         .json({ code: "SERVER_ERROR", message: "Could not send message." });
+    }
+  },
+);
+
+
+// --- Live match video (match_streams + LiveKit) ------------------------------
+//
+// In-website live video (Coder's spec, 2026-12-20): a logged-in user
+// taps "Live করুন" on the live match page, their phone camera starts,
+// and viewers watch inside the website — video on top, score strip
+// overlay below, swipe between 2-3 streamers. The video itself never
+// touches this server: a hosted WebRTC service (LiveKit Cloud) carries
+// it phone -> viewers, so the site stays light. This server only:
+//   * keeps the stream registry (`match_streams`: who is live now),
+//   * signs short-lived LiveKit access tokens (room `match-<id>`;
+//     publish only for a logged-in user during a live match,
+//     subscribe-only for viewers, guests included).
+// Identity note: streamer = `streamer-<userId>`, viewer =
+// `viewer-<userId|random>` — LiveKit kicks duplicate identities, so a
+// streamer watching their own match must not collide with themselves.
+// Env: LIVEKIT_URL (wss://...), LIVEKIT_API_KEY, LIVEKIT_API_SECRET.
+// Without them everything degrades gracefully: the stream list reports
+// configured:false and start/view-token answer 503 LIVE_NOT_CONFIGURED
+// — the match page simply shows the normal (no-video) UI.
+// A stream whose heartbeat is older than 90s is treated as ended
+// (phone died / tab closed without pressing stop).
+
+const LIVEKIT_URL = process.env.LIVEKIT_URL || "";
+const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || "";
+const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || "";
+const MAX_STREAMERS_PER_MATCH = 4;
+const STREAM_STALE_MS = 90_000;
+
+function livekitConfigured() {
+  return Boolean(LIVEKIT_URL && LIVEKIT_API_KEY && LIVEKIT_API_SECRET);
+}
+
+/** Sign a LiveKit access token (HS256 JWT with the `video` grant). */
+function signLiveKitToken({ identity, name, room, canPublish }) {
+  return jwt.sign(
+    {
+      name: name ?? identity,
+      video: {
+        room,
+        roomJoin: true,
+        canPublish: Boolean(canPublish),
+        canSubscribe: true,
+        canPublishData: false,
+      },
+    },
+    LIVEKIT_API_SECRET,
+    {
+      algorithm: "HS256",
+      issuer: LIVEKIT_API_KEY,
+      subject: identity,
+      expiresIn: "6h",
+    },
+  );
+}
+
+function shapeStream(stream) {
+  return {
+    id: idOf(stream),
+    matchId: stream.matchId != null ? String(stream.matchId) : null,
+    userId: stream.userId != null ? String(stream.userId) : null,
+    userName: stream.userName ?? null,
+    userImage: stream.userImage ?? null,
+    startedAt: stream.startedAt ?? null,
+  };
+}
+
+/** Active (heartbeat-fresh) streams of a match; stale rows are ended. */
+async function activeStreams(db, matchId) {
+  const docs = await db
+    .collection("match_streams")
+    .find({ matchId: String(matchId), active: true })
+    .sort({ startedAt: 1 })
+    .toArray();
+  const now = Date.now();
+  const fresh = [];
+  for (const doc of docs) {
+    const seen = new Date(doc.updatedAt ?? doc.startedAt ?? 0).getTime();
+    if (now - seen > STREAM_STALE_MS) {
+      await db
+        .collection("match_streams")
+        .updateOne(
+          { _id: doc._id },
+          { $set: { active: false, endedAt: new Date() } },
+        );
+    } else {
+      fresh.push(doc);
+    }
+  }
+  return fresh;
+}
+
+async function emitStreams(db, matchId) {
+  const streams = await activeStreams(db, matchId);
+  io.to(`match:${String(matchId)}`).emit("match-streams", {
+    streams: streams.map(shapeStream),
+  });
+  return streams;
+}
+
+/** GET /public/matches/:id/streams — who is live now (public). */
+app.get("/public/matches/:id/streams", async (req, res) => {
+  if (dbNotConfigured(res)) return;
+  try {
+    const db = await getDb();
+    const match = await findDocById(db.collection("matches"), req.params.id);
+    if (!match) return res.status(404).json({ code: "MATCH_NOT_FOUND" });
+    if (match.status !== "live" || !livekitConfigured()) {
+      return res
+        .status(200)
+        .json({ configured: livekitConfigured(), streams: [] });
+    }
+    const streams = await activeStreams(db, idOf(match));
+    return res.status(200).json({
+      configured: true,
+      streams: streams.map(shapeStream),
+    });
+  } catch (error) {
+    console.error("[streams list] failed:", error);
+    return res.status(500).json({ code: "SERVER_ERROR" });
+  }
+});
+
+/**
+ * POST /matches/:id/streams/start — logged-in user goes live.
+ * Registers (or refreshes) their stream and returns a publish token.
+ * Max 4 concurrent streamers per match; re-starting replaces own row.
+ */
+app.post(
+  "/matches/:id/streams/start",
+  verifyJWT,
+  requireRole("admin", "captain", "moderator", "player"),
+  async (req, res) => {
+    if (!livekitConfigured()) {
+      return res.status(503).json({
+        code: "LIVE_NOT_CONFIGURED",
+        message: "Live video is not set up yet.",
+      });
+    }
+    try {
+      const db = await getDb();
+      const match = await findDocById(db.collection("matches"), req.params.id);
+      if (!match) return res.status(404).json({ code: "MATCH_NOT_FOUND" });
+      if (match.status !== "live") {
+        return res.status(409).json({
+          code: "MATCH_NOT_LIVE",
+          message: "This match is not live.",
+        });
+      }
+      const matchId = idOf(match);
+      const userId = String(req.user.userId);
+      const current = await activeStreams(db, matchId);
+      const mine = current.find((s) => String(s.userId) === userId);
+      if (!mine && current.length >= MAX_STREAMERS_PER_MATCH) {
+        return res.status(409).json({
+          code: "STREAM_LIMIT",
+          message: "Too many people are already live in this match.",
+        });
+      }
+      const me = await findUserById(db, userId);
+      const now = new Date();
+      let streamDoc;
+      if (mine) {
+        await db
+          .collection("match_streams")
+          .updateOne({ _id: mine._id }, { $set: { updatedAt: now } });
+        streamDoc = { ...mine, updatedAt: now };
+      } else {
+        const doc = {
+          matchId,
+          userId,
+          userName: me?.name ?? null,
+          userImage: me?.image ?? null,
+          active: true,
+          startedAt: now,
+          updatedAt: now,
+          endedAt: null,
+        };
+        const inserted = await db.collection("match_streams").insertOne(doc);
+        streamDoc = { ...doc, _id: inserted.insertedId };
+        await logActivity(db, req, {
+          action: "stream_started",
+          targetType: "match",
+          targetId: matchId,
+          details: { streamId: idOf(streamDoc) },
+        });
+      }
+      const room = `match-${matchId}`;
+      const token = signLiveKitToken({
+        identity: `streamer-${userId}`,
+        name: me?.name ?? "Streamer",
+        room,
+        canPublish: true,
+      });
+      await emitStreams(db, matchId);
+      return res.status(200).json({
+        url: LIVEKIT_URL,
+        room,
+        token,
+        stream: shapeStream(streamDoc),
+      });
+    } catch (error) {
+      console.error("[stream start] failed:", error);
+      return res
+        .status(500)
+        .json({ code: "SERVER_ERROR", message: "Could not start live." });
+    }
+  },
+);
+
+/**
+ * POST /matches/:id/streams/view-token — subscribe-only token.
+ * Public: guests may watch. Identity is always a fresh viewer id so
+ * it can never collide with a streamer identity in the room.
+ */
+app.post("/matches/:id/streams/view-token", async (req, res) => {
+  if (dbNotConfigured(res)) return;
+  if (!livekitConfigured()) {
+    return res.status(503).json({
+      code: "LIVE_NOT_CONFIGURED",
+      message: "Live video is not set up yet.",
+    });
+  }
+  try {
+    const db = await getDb();
+    const match = await findDocById(db.collection("matches"), req.params.id);
+    if (!match) return res.status(404).json({ code: "MATCH_NOT_FOUND" });
+    if (match.status !== "live") {
+      return res.status(409).json({
+        code: "MATCH_NOT_LIVE",
+        message: "This match is not live.",
+      });
+    }
+    const room = `match-${idOf(match)}`;
+    const token = signLiveKitToken({
+      identity: `viewer-${Math.random().toString(36).slice(2, 10)}`,
+      name: "Viewer",
+      room,
+      canPublish: false,
+    });
+    return res.status(200).json({ url: LIVEKIT_URL, room, token });
+  } catch (error) {
+    console.error("[stream view-token] failed:", error);
+    return res.status(500).json({ code: "SERVER_ERROR" });
+  }
+});
+
+/** POST /matches/:id/streams/heartbeat — streamer keeps stream alive. */
+app.post(
+  "/matches/:id/streams/heartbeat",
+  verifyJWT,
+  requireRole("admin", "captain", "moderator", "player"),
+  async (req, res) => {
+    try {
+      const db = await getDb();
+      const match = await findDocById(db.collection("matches"), req.params.id);
+      if (!match) return res.status(404).json({ code: "MATCH_NOT_FOUND" });
+      await db.collection("match_streams").updateMany(
+        {
+          matchId: idOf(match),
+          userId: String(req.user.userId),
+          active: true,
+        },
+        { $set: { updatedAt: new Date() } },
+      );
+      return res.status(200).json({ ok: true });
+    } catch (error) {
+      console.error("[stream heartbeat] failed:", error);
+      return res.status(500).json({ code: "SERVER_ERROR" });
+    }
+  },
+);
+
+/** POST /matches/:id/streams/stop — streamer ends their own stream. */
+app.post(
+  "/matches/:id/streams/stop",
+  verifyJWT,
+  requireRole("admin", "captain", "moderator", "player"),
+  async (req, res) => {
+    try {
+      const db = await getDb();
+      const match = await findDocById(db.collection("matches"), req.params.id);
+      if (!match) return res.status(404).json({ code: "MATCH_NOT_FOUND" });
+      const matchId = idOf(match);
+      await db.collection("match_streams").updateMany(
+        { matchId, userId: String(req.user.userId), active: true },
+        { $set: { active: false, endedAt: new Date() } },
+      );
+      await logActivity(db, req, {
+        action: "stream_stopped",
+        targetType: "match",
+        targetId: matchId,
+        details: {},
+      });
+      await emitStreams(db, matchId);
+      return res.status(200).json({ ok: true });
+    } catch (error) {
+      console.error("[stream stop] failed:", error);
+      return res.status(500).json({ code: "SERVER_ERROR" });
+    }
+  },
+);
+
+/**
+ * DELETE /matches/:id/streams/:streamId — own stream, or any stream
+ * for admin/moderator (oversight).
+ */
+app.delete(
+  "/matches/:id/streams/:streamId",
+  verifyJWT,
+  requireRole("admin", "captain", "moderator", "player"),
+  async (req, res) => {
+    try {
+      const db = await getDb();
+      const match = await findDocById(db.collection("matches"), req.params.id);
+      if (!match) return res.status(404).json({ code: "MATCH_NOT_FOUND" });
+      const stream = await findDocById(
+        db.collection("match_streams"),
+        req.params.streamId,
+      );
+      if (!stream || String(stream.matchId) !== idOf(match)) {
+        return res.status(404).json({ code: "STREAM_NOT_FOUND" });
+      }
+      const roles = req.user.roles ?? [];
+      const own = String(stream.userId) === String(req.user.userId);
+      if (!own && !roles.includes("admin") && !roles.includes("moderator")) {
+        return res.status(403).json({
+          code: "FORBIDDEN",
+          message: "You cannot stop this stream.",
+        });
+      }
+      await db
+        .collection("match_streams")
+        .updateOne(
+          { _id: stream._id },
+          { $set: { active: false, endedAt: new Date() } },
+        );
+      await logActivity(db, req, {
+        action: "stream_stopped",
+        targetType: "match",
+        targetId: idOf(match),
+        details: { streamId: idOf(stream), byOversight: !own },
+      });
+      await emitStreams(db, idOf(match));
+      return res.status(200).json({ ok: true });
+    } catch (error) {
+      console.error("[stream delete] failed:", error);
+      return res.status(500).json({ code: "SERVER_ERROR" });
     }
   },
 );
@@ -9259,6 +9611,12 @@ app.post(
           }
           await db.collection("standings").deleteMany({ $or: idFilters });
         }
+        // Live video ends with the match (registry rows stay as history).
+        await db.collection("match_streams").updateMany(
+          { matchId: idOf(match), active: true },
+          { $set: { active: false, endedAt: now } },
+        );
+        io.to(`match:${idOf(match)}`).emit("match-streams", { streams: [] });
         const updatedMatch = await loadMatchById(db, match._id);
         await emitMatchUpdated(db, updatedMatch, ["match-updated"]);
         if (tournamentId != null) {
@@ -11171,6 +11529,8 @@ app.use((err, req, res, _next) => {
 //                          a legacy unique index is dropped below)
 //      notifications:      { userId: 1, createdAt: -1 }    (Phase 11)
 //      match_messages:     { matchId: 1, createdAt: -1 }   (match chat)
+//      match_streams:      { matchId: 1, active: 1 }       (live video)
+//      match_streams:      { matchId: 1, userId: 1 }       (live video)
 //      squad_requests:     { teamId: 1, status: 1 }        (Round 2)
 //      squad_requests:     { playerId: 1, status: 1 }      (Round 2)
 //      chat_messages:      { groupKey: 1, createdAt: -1 } (Round 4)
@@ -11252,6 +11612,18 @@ async function createIndexes() {
     index: await db
       .collection("notifications")
       .createIndex({ userId: 1, createdAt: -1 }),
+  });
+  results.push({
+    collection: "match_streams",
+    index: await db
+      .collection("match_streams")
+      .createIndex({ matchId: 1, active: 1 }),
+  });
+  results.push({
+    collection: "match_streams",
+    index: await db
+      .collection("match_streams")
+      .createIndex({ matchId: 1, userId: 1 }),
   });
   results.push({
     collection: "match_messages",
