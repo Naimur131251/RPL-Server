@@ -328,6 +328,10 @@ const SHEET_TABS = {
   ],
   Payments: ["ID", "Team", "Player", "Amount (Tk)", "Updated"],
   Applications: ["ID", "Tournament", "Team", "Status", "Applied"],
+  BallByBall: ["ID", "Match", "Tournament", "Date", "Innings", "Over.Ball", "Bowler", "Striker", "Non-Striker", "Bat Runs", "Extra", "Extra Runs", "Ball Total", "Wicket?", "Dismissed", "Dismissal", "Fielder", "Score After", "Scorer (Moderator)", "Details"],
+  Batting: ["ID", "Match", "Tournament", "Date", "Innings", "Team", "Player", "Runs", "Balls", "4s", "6s", "Strike Rate", "Out?", "Dismissal", "Bowler", "Fielder", "Scorer (Moderator)"],
+  Bowling: ["ID", "Match", "Tournament", "Date", "Innings", "Team", "Bowler", "Overs", "Maidens", "Runs", "Wickets", "Economy", "Scorer (Moderator)"],
+  Moderators: ["ID", "Name", "Phone", "Email", "Category", "Position", "Team", "Roles", "Status", "Assigned Matches", "Scored Matches", "Registered"],
 };
 
 function sheetConfigured() {
@@ -373,6 +377,10 @@ async function buildSheetRows(db) {
 
   const byCreated = (a, b) =>
     String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? ""));
+
+  const detailTabs = buildMatchDetailTabs({
+    users, matches, resultByMatch, teamName, userName, tournamentName,
+  });
 
   return {
     Players: [...users].sort(byCreated).map((u) => [
@@ -444,6 +452,147 @@ async function buildSheetRows(db) {
       sheetCell(r.status),
       sheetCell(r.createdAt),
     ]),
+    BallByBall: detailTabs.BallByBall,
+    Batting: detailTabs.Batting,
+    Bowling: detailTabs.Bowling,
+    Moderators: detailTabs.Moderators,
+  };
+}
+
+/**
+ * Build the four match-detail tabs (BallByBall / Batting / Bowling /
+ * Moderators). Ball-by-ball rows come from scorecard innings
+ * `deliveries` (recorded by the live console; older matches scored
+ * before that have batting/bowling summaries only). Scorecard source
+ * per match: verified result scorecard, else the live match scorecard.
+ */
+function buildMatchDetailTabs({
+  users, matches, resultByMatch, teamName, userName, tournamentName,
+}) {
+  const ballRows = [];
+  const battingRows = [];
+  const bowlingRows = [];
+  const sorted = [...matches].sort((a, b) =>
+    String(a.date ?? "").localeCompare(String(b.date ?? "")),
+  );
+  const scorerOf = (m, result) =>
+    m.scorerName ||
+    userName(m.scorerId) ||
+    userName(m.liveScore?.updatedBy) ||
+    userName(result?.submittedBy) ||
+    userName(m.assignedModeratorId) ||
+    "";
+  for (const m of sorted) {
+    const result = resultByMatch.get(String(m._id));
+    const scorecard = result?.scorecard ?? m.scorecard ?? [];
+    if (!Array.isArray(scorecard) || scorecard.length === 0) continue;
+    const matchLabel = `${teamName(m.teamAId) || m.teamAName || "?"} vs ${teamName(m.teamBId) || m.teamBName || "?"}`;
+    const tournament = tournamentName(m.tournamentId);
+    const scorer = scorerOf(m, result);
+    for (const inn of scorecard) {
+      if (!inn) continue;
+      const inningsNo = inn.inningsNo ?? "";
+      const battingTeam = teamName(inn.battingTeamId);
+      const bowlingTeam =
+        String(inn.battingTeamId) === String(m.teamAId)
+          ? teamName(m.teamBId)
+          : teamName(m.teamAId);
+      const nameIn = (entry) =>
+        entry?.name || userName(entry?.playerId) || "";
+      for (const d of inn.deliveries ?? []) {
+        const extraLabel =
+          d.extra === "wide" ? "Wide" : d.extra === "noBall" ? "No ball" : "";
+        const ballTotal = (Number(d.runs) || 0) + (Number(d.extraRuns) || 0);
+        const desc = d.wicket
+          ? `WICKET! ${d.dismissedName || ""} ${d.dismissalHow || ""}`.trim()
+          : d.extra
+            ? extraLabel.toLowerCase()
+            : d.runs === 0
+              ? "dot ball"
+              : d.runs === 4
+                ? "FOUR"
+                : d.runs === 6
+                  ? "SIX"
+                  : `${d.runs} run${d.runs === 1 ? "" : "s"}`;
+        ballRows.push([
+          `${m._id}-${inningsNo}-${d.seq ?? ballRows.length + 1}`,
+          matchLabel, tournament, sheetCell(m.date), String(inningsNo),
+          `${d.over ?? ""}.${d.ball ?? ""}`,
+          d.bowlerName || userName(d.bowlerId),
+          d.strikerName || userName(d.strikerId),
+          d.nonStrikerName || userName(d.nonStrikerId),
+          String(Number(d.runs) || 0), extraLabel,
+          String(Number(d.extraRuns) || 0), String(ballTotal),
+          d.wicket ? "YES" : "No",
+          d.dismissedName || userName(d.dismissedId),
+          sheetCell(d.dismissalHow),
+          d.fielderName || userName(d.fielderId),
+          sheetCell(d.scoreAfter), scorer,
+          `${d.bowlerName || userName(d.bowlerId)} to ${d.strikerName || userName(d.strikerId)}, ${desc}`,
+        ]);
+      }
+      for (const b of inn.batting ?? []) {
+        const balls = Number(b.balls ?? b.ballsFaced) || 0;
+        const runs = Number(b.runs) || 0;
+        battingRows.push([
+          `${m._id}-${inningsNo}-bat-${b.playerId ?? nameIn(b)}`,
+          matchLabel, tournament, sheetCell(m.date), String(inningsNo),
+          battingTeam, nameIn(b), String(runs), String(balls),
+          String(Number(b.fours) || 0), String(Number(b.sixes) || 0),
+          balls > 0 ? (Math.round((runs / balls) * 10000) / 100).toFixed(2) : "0.00",
+          b.dismissal ? "Out" : "Not out",
+          b.dismissal?.text || sheetCell(b.dismissal?.how),
+          userName(b.dismissal?.bowlerId),
+          userName(b.dismissal?.fielderId),
+          scorer,
+        ]);
+      }
+      for (const b of inn.bowling ?? []) {
+        const balls = Number(b.balls) || 0;
+        const runs = Number(b.runs) || 0;
+        bowlingRows.push([
+          `${m._id}-${inningsNo}-bowl-${b.playerId ?? nameIn(b)}`,
+          matchLabel, tournament, sheetCell(m.date), String(inningsNo),
+          bowlingTeam, nameIn(b),
+          `${Math.floor(balls / 6)}.${balls % 6}`,
+          String(Number(b.maidens) || 0), String(runs),
+          String(Number(b.wickets) || 0),
+          balls > 0 ? (Math.round((runs / (balls / 6)) * 100) / 100).toFixed(2) : "0.00",
+          scorer,
+        ]);
+      }
+    }
+  }
+  const moderators = users.filter((u) => (u.roles ?? []).includes("moderator"));
+  const moderatorRows = moderators.map((u) => {
+    const assigned = matches.filter(
+      (m) => String(m.assignedModeratorId) === String(u._id),
+    ).length;
+    const scoredIds = new Set();
+    for (const m of matches) {
+      const result = resultByMatch.get(String(m._id));
+      if (
+        String(m.scorerId) === String(u._id) ||
+        String(m.liveScore?.updatedBy) === String(u._id) ||
+        String(result?.submittedBy) === String(u._id)
+      ) {
+        scoredIds.add(String(m._id));
+      }
+    }
+    return [
+      String(u._id),
+      sheetCell(u.name), sheetCell(u.phoneNumber), sheetCell(u.email),
+      sheetCell(u.category), sheetCell(u.position), teamName(u.teamId),
+      sheetCell(u.roles ?? ["player"]), sheetCell(u.status ?? "active"),
+      String(assigned), String(scoredIds.size), sheetCell(u.createdAt),
+    ];
+  });
+
+  return {
+    BallByBall: ballRows,
+    Batting: battingRows,
+    Bowling: bowlingRows,
+    Moderators: moderatorRows,
   };
 }
 
@@ -494,12 +643,27 @@ async function syncSheetTabs(tabNames) {
   return counts;
 }
 
-/** Fire-and-forget tab refresh; never throws into a user request. */
+/**
+ * Fire-and-forget tab refresh; never throws into a user request.
+ * Debounced/coalesced (4s window): during live scoring a ball lands
+ * every few seconds, so bursts collapse into one whole-tab refresh
+ * instead of hammering the Apps Script webhook per delivery.
+ */
+const pendingSheetTabs = new Set();
+let sheetSyncTimer = null;
 function queueSheetSync(tabNames) {
   if (!sheetConfigured() || tabNames.length === 0) return;
-  syncSheetTabs([...new Set(tabNames)]).catch((error) => {
-    console.error("[google-sheet] sync failed:", error.message);
-  });
+  for (const tab of tabNames) pendingSheetTabs.add(tab);
+  if (sheetSyncTimer) return;
+  sheetSyncTimer = setTimeout(() => {
+    sheetSyncTimer = null;
+    const tabs = [...pendingSheetTabs];
+    pendingSheetTabs.clear();
+    syncSheetTabs(tabs).catch((error) => {
+      console.error("[google-sheet] sync failed:", error.message);
+    });
+  }, 4000);
+  if (typeof sheetSyncTimer.unref === "function") sheetSyncTimer.unref();
 }
 
 /**
@@ -515,23 +679,25 @@ function sheetTabsForRequest(method, path) {
   if (path === "/auth/exchange" || path === "/auth/swap-device") {
     return ["Players"];
   }
-  if (path.startsWith("/admin/users/")) return ["Players", "Teams"];
+  if (path.startsWith("/admin/users/")) return ["Players", "Teams", "Moderators", "BallByBall", "Batting", "Bowling"];
   if (path === "/teams" || path.startsWith("/teams/")) {
     if (path.includes("/payment")) return ["Payments"];
-    return ["Teams", "Players"];
+    return ["Teams", "Players", "Moderators", "BallByBall", "Batting", "Bowling"];
   }
   if (path.startsWith("/admin/squad-requests")) return ["Teams", "Players"];
   if (path === "/tournaments" || path.startsWith("/tournaments/")) {
     if (path.endsWith("/apply")) return ["Applications"];
-    return ["Tournaments", "Matches", "Applications"];
+    return ["Tournaments", "Matches", "Applications", "BallByBall", "Batting", "Bowling"];
   }
   if (path.startsWith("/admin/applications/")) return ["Applications"];
   if (path === "/matches" || path.startsWith("/matches/")) {
     if (path.includes("/scorer/") || path.endsWith("/messages")) return [];
-    return ["Matches"];
+    // Includes PATCH /matches/:id/score (every ball / undo) and
+    // fixture create/update/assign-moderator.
+    return ["Matches", "BallByBall", "Batting", "Bowling", "Moderators"];
   }
   if (path === "/results" || path.startsWith("/results/")) {
-    return ["Matches"];
+    return ["Matches", "BallByBall", "Batting", "Bowling", "Moderators"];
   }
   if (path.startsWith("/payment-requests/")) return ["Payments"];
   return [];
