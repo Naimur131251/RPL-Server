@@ -318,7 +318,7 @@ const GOOGLE_SHEET_SECRET = process.env.GOOGLE_SHEET_SECRET || "";
 const SHEET_TABS = {
   Players: [
     "ID", "Name", "Phone", "Email", "Category", "Position", "Team",
-    "Jersey", "Roles", "Status", "Registered",
+    "Jersey", "Roles", "Status", "Registered", "Image",
   ],
   Teams: ["ID", "Name", "Captain", "Players", "Status", "Created"],
   Tournaments: ["ID", "Name", "Start", "End", "Status", "Champion"],
@@ -331,7 +331,7 @@ const SHEET_TABS = {
   BallByBall: ["ID", "Match", "Tournament", "Date", "Innings", "Over.Ball", "Bowler", "Striker", "Non-Striker", "Bat Runs", "Extra", "Extra Runs", "Ball Total", "Wicket?", "Dismissed", "Dismissal", "Fielder", "Score After", "Scorer (Moderator)", "Details"],
   Batting: ["ID", "Match", "Tournament", "Date", "Innings", "Team", "Player", "Runs", "Balls", "4s", "6s", "Strike Rate", "Out?", "Dismissal", "Bowler", "Fielder", "Scorer (Moderator)"],
   Bowling: ["ID", "Match", "Tournament", "Date", "Innings", "Team", "Bowler", "Overs", "Maidens", "Runs", "Wickets", "Economy", "Scorer (Moderator)"],
-  Moderators: ["ID", "Name", "Phone", "Email", "Category", "Position", "Team", "Roles", "Status", "Assigned Matches", "Scored Matches", "Registered"],
+  Moderators: ["ID", "Name", "Phone", "Email", "Category", "Position", "Team", "Roles", "Status", "Assigned Matches", "Scored Matches", "Registered", "Image"],
 };
 
 function sheetConfigured() {
@@ -395,6 +395,7 @@ async function buildSheetRows(db) {
       sheetCell(u.roles ?? ["player"]),
       sheetCell(u.status ?? "active"),
       sheetCell(u.createdAt),
+      sheetCell(u.image),
     ]),
     Teams: [...teams].sort(byCreated).map((t) => [
       String(t._id),
@@ -585,6 +586,7 @@ function buildMatchDetailTabs({
       sheetCell(u.category), sheetCell(u.position), teamName(u.teamId),
       sheetCell(u.roles ?? ["player"]), sheetCell(u.status ?? "active"),
       String(assigned), String(scoredIds.size), sheetCell(u.createdAt),
+      sheetCell(u.image),
     ];
   });
 
@@ -742,6 +744,17 @@ app.post(
     }
   },
 );
+
+/**
+ * POST /me/profile-updated — profile edits happen in Better Auth
+ * (Next.js), outside this server, so the client pings here after a
+ * successful save; the Players/Moderators tabs (incl. the Image
+ * column) refresh in the Sheet. Fire-and-forget, always ok.
+ */
+app.post("/me/profile-updated", verifyJWT, async (_req, res) => {
+  queueSheetSync(["Players", "Moderators"]);
+  return res.status(200).json({ ok: true });
+});
 
 // ---------------------------------------------------------------------------
 // 6. Phase 3 — session verification, JWT helpers, verifyJWT middleware
@@ -2162,7 +2175,25 @@ app.get("/public/tournaments/:id", async (req, res) => {
     for (const reg of registrations) {
       const team = reg.teamId != null ? teamMap.get(String(reg.teamId)) : null;
       if (!team) continue;
-      participatingTeams.push({ ...teamBrief(team) });
+      // Trading cards: public-safe roster (name/image/category/
+      // position only — never phone/email/amounts) + captainId so
+      // the client can pin/badge the captain card.
+      const rosterDocs = await db
+        .collection("user")
+        .find({ teamId: { $in: idCandidates(idOf(team)) } })
+        .project({ name: 1, image: 1, category: 1, position: 1 })
+        .toArray();
+      participatingTeams.push({
+        ...teamBrief(team),
+        captainId: team.captainId != null ? String(team.captainId) : null,
+        roster: rosterDocs.map((u) => ({
+          id: String(u._id),
+          name: u.name ?? null,
+          image: u.image ?? null,
+          category: u.category ?? null,
+          position: u.position ?? null,
+        })),
+      });
     }
 
     const matchDocs = (
@@ -2452,6 +2483,9 @@ app.post(
       const inserted = await db.collection("match_messages").insertOne(doc);
       const message = shapeMatchMessage({ ...doc, _id: inserted.insertedId });
       io.to(`match:${idOf(match)}`).emit("match-chat", message);
+      // Chat push (push-only): previous participants of this match
+      // chat (its derived membership) minus the sender.
+      void pushMatchChatMessage(db, match, req.user.userId, doc);
       return res.status(201).json({ message });
     } catch (error) {
       console.error("[match message create] failed:", error);
@@ -3250,6 +3284,9 @@ app.post(
         group,
       );
       io.to(`chat:${group.key}`).emit("chat-message", message);
+      // Chat push (push-only, no in-app notification record): other
+      // derived members get a phone notification. Fire-and-forget.
+      void pushGroupChatMessage(db, group, me, doc, mentionDocs);
       return res.status(201).json({ message });
     } catch (error) {
       console.error("[chat message create] failed:", error);
@@ -10861,7 +10898,7 @@ function renderPushBody(type, rawData, lang) {
  * Fire-and-forget by contract (callers use `void`): never throws,
  * silently no-ops when push is unconfigured or nobody subscribed.
  */
-async function sendPushToUsers(db, userIds, type, data, link) {
+async function sendPushToUsers(db, userIds, type, data, link, options = {}) {
   try {
     const wp = await getWebPush();
     if (!wp || !db || !Array.isArray(userIds) || userIds.length === 0) return;
@@ -10881,10 +10918,17 @@ async function sendPushToUsers(db, userIds, type, data, link) {
     await Promise.allSettled(
       subs.map(async (sub) => {
         const lang = langByUser.get(String(sub.userId)) ?? "bn";
+        const custom =
+          typeof options.payloadFor === "function"
+            ? options.payloadFor(String(sub.userId), lang)
+            : null;
         const payload = JSON.stringify({
-          title: PUSH_TITLE,
-          body: renderPushBody(type, data, lang),
-          link: link ?? null,
+          title: custom?.title ?? PUSH_TITLE,
+          body: custom?.body ?? renderPushBody(type, data, lang),
+          link: custom?.link ?? link ?? null,
+          // Collapse key: a newer push with the same tag replaces the
+          // older one on the phone instead of stacking (chat bursts).
+          tag: custom?.tag ?? options.tag ?? null,
         });
         try {
           await wp.sendNotification(
@@ -10909,6 +10953,121 @@ async function sendPushToUsers(db, userIds, type, data, link) {
     );
   } catch (error) {
     console.error("[push] fan-out failed:", error);
+  }
+}
+
+// --- Chat message push (push-only) ----------------------------------------
+// Team chat, captains chat and match chat messages push to the other
+// members' phones: chat name as title, "Sender: preview" as body, in
+// each recipient's language. Deliberately NO in-app notification
+// record — the bell and unread badges already cover chat, and a
+// record per message would flood them. Same graceful no-op as all
+// push when VAPID keys are unset. The per-chat tag collapses a burst
+// of messages into one phone notification (latest wins).
+
+function chatPushPreview(text) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  return clean.length > 80 ? `${clean.slice(0, 79)}…` : clean;
+}
+
+async function sendChatPush(
+  db,
+  { recipientIds, senderId, senderName, chatName, text, link, tag, mentionedIds },
+) {
+  try {
+    const mentioned = new Set((mentionedIds ?? []).map((id) => String(id)));
+    let ids = [...new Set((recipientIds ?? []).map((id) => String(id)))].filter(
+      (id) => id !== String(senderId),
+    );
+    if (ids.length === 0) return;
+    // Only active accounts receive chat push.
+    const users = await db
+      .collection("user")
+      .find({ _id: { $in: ids.flatMap((id) => chatIdVariants(id)) } })
+      .toArray();
+    const active = new Set(
+      users
+        .filter((u) => (u.status ?? "active") === "active")
+        .map((u) => String(u._id)),
+    );
+    ids = ids.filter((id) => active.has(id));
+    if (ids.length === 0) return;
+    const preview = chatPushPreview(text);
+    const sender = senderName || "RPL";
+    await sendPushToUsers(db, ids, "chat_message", {}, link, {
+      tag,
+      payloadFor: (userId, lang) => ({
+        title: chatName?.[lang] ?? chatName?.bn ?? PUSH_TITLE,
+        body: mentioned.has(userId)
+          ? lang === "en"
+            ? `${sender} mentioned you: ${preview}`
+            : `${sender} আপনাকে mention করেছেন: ${preview}`
+          : `${sender}: ${preview}`,
+        link,
+        tag,
+      }),
+    });
+  } catch (error) {
+    console.error("[push] chat push failed:", error);
+  }
+}
+
+/** Group chat (team / captains): recipients = derived members. */
+async function pushGroupChatMessage(db, group, me, doc, mentionDocs) {
+  try {
+    const members = await chatGroupMembers(db, group);
+    const chatName =
+      group.type === "captains"
+        ? { bn: "ক্যাপ্টেনদের গ্রুপ", en: "Captains chat" }
+        : {
+            bn: `${group.title ?? "টিম"} — টিম চ্যাট`,
+            en: `${group.title ?? "Team"} — Team chat`,
+          };
+    await sendChatPush(db, {
+      recipientIds: members.map((m) => m._id),
+      senderId: me._id,
+      senderName: me.name ?? doc.senderName ?? null,
+      chatName,
+      text: doc.text,
+      link: group.type === "captains" ? "/captain/chat" : "/player/chat",
+      tag: `rpl-chat-${group.key}`,
+      mentionedIds: (mentionDocs ?? []).map((m) => m.id),
+    });
+  } catch (error) {
+    console.error("[push] group chat push failed:", error);
+  }
+}
+
+/**
+ * Match chat has no fixed membership (public read, signed-in write),
+ * so its derived members are the people who have already posted in
+ * this match's chat. First message in a match pushes to nobody.
+ */
+async function pushMatchChatMessage(db, match, senderId, doc) {
+  try {
+    const matchId = idOf(match);
+    const participantIds = await db
+      .collection("match_messages")
+      .distinct("userId", { matchId });
+    const label =
+      match.teamAName && match.teamBName
+        ? `${match.teamAName} vs ${match.teamBName}`
+        : null;
+    await sendChatPush(db, {
+      recipientIds: participantIds,
+      senderId,
+      senderName: doc.userName ?? null,
+      chatName: {
+        bn: label ? `${label} — ম্যাচ চ্যাট` : "ম্যাচ চ্যাট",
+        en: label ? `${label} — Match chat` : "Match chat",
+      },
+      text: doc.text,
+      link: `/matches/${matchId}`,
+      tag: `rpl-match-chat-${matchId}`,
+      mentionedIds: [],
+    });
+  } catch (error) {
+    console.error("[push] match chat push failed:", error);
   }
 }
 
